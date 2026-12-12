@@ -451,6 +451,11 @@ pub(crate) fn ja_lookup(en: &'static str) -> &'static str {
             "一部の効果音 1–9 ショートカットが競合しています。クリックして修飾キーを変更できます。"
         }
         "Folder" => "フォルダ",
+        "Default Sounds" => "既定効果音",
+        "Downloading" => "ダウンロード中",
+        "Downloading default sound effects…" => "既定効果音をダウンロードしています…",
+        "Could not download the default sounds." => "既定効果音をダウンロードできませんでした。",
+        "Get Default Sounds" => "既定効果音を取得",
         "Stop" => "再生停止",
         "Play to" => "出力先",
         "Soundpad Volume" => "効果音ボリューム",

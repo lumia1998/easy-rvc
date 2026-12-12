@@ -574,7 +574,7 @@ where
         let host_w = wide(&host);
         let connect = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), port, 0);
         if connect.is_null() {
-            return Err("Could not connect to GitHub.".into());
+            return Err(format!("Could not connect to {host}."));
         }
         let _connect_guard = HandleGuard(connect);
 
@@ -618,7 +618,7 @@ where
         .is_ok()
             && !(200..300).contains(&status_code)
         {
-            return Err(format!("GitHub returned HTTP {status_code}"));
+            return Err(format!("{host} returned HTTP {status_code}"));
         }
 
         let mut content_len: u32 = 0;
@@ -782,7 +782,7 @@ fn http_head_redirect_location(url: &str, current_version: &str) -> Result<Strin
 }
 
 #[cfg(windows)]
-fn http_get_text(url: &str, current_version: &str, max_bytes: usize) -> Result<String, String> {
+pub(crate) fn http_get_text(url: &str, current_version: &str, max_bytes: usize) -> Result<String, String> {
     let mut buf = Vec::with_capacity(4096);
     let accept = if url.starts_with("https://api.github.com/") {
         "Accept: application/vnd.github+json\r\n"
@@ -806,7 +806,7 @@ fn http_get_text(url: &str, current_version: &str, max_bytes: usize) -> Result<S
 }
 
 #[cfg(windows)]
-fn http_download_file<F>(
+pub(crate) fn http_download_file<F>(
     url: &str,
     current_version: &str,
     dst: &Path,
@@ -845,12 +845,12 @@ fn http_head_redirect_location(_url: &str, _current_version: &str) -> Result<Str
 }
 
 #[cfg(not(windows))]
-fn http_get_text(_url: &str, _current_version: &str, _max_bytes: usize) -> Result<String, String> {
+pub(crate) fn http_get_text(_url: &str, _current_version: &str, _max_bytes: usize) -> Result<String, String> {
     Err("Update check is only supported on Windows.".into())
 }
 
 #[cfg(not(windows))]
-fn http_download_file<F>(
+pub(crate) fn http_download_file<F>(
     _url: &str,
     _current_version: &str,
     _dst: &Path,

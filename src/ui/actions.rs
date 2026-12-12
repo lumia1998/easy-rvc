@@ -4,6 +4,7 @@ use crate::i18n::LanguageSetting;
 use crate::model_import::import_paths_into_models_dir;
 use crate::runtime_setup::{available_gib, normalize_runtime_root};
 use crate::update_check::{ReleaseUpdate, UpdateStatus, launch_installer};
+use crate::preset_sounds::{PresetDownloadReport, download_preset_sounds};
 use crate::scanner::{VoiceModel, scan_models, scan_sounds};
 use crate::ui::app_view::{
     ActiveTab, EasyRvcApp, HotkeyCaptureTarget, SettingsSection, SoundpadOutput, SoundpadSource,
@@ -907,6 +908,43 @@ impl EasyRvcApp {
         cx.notify();
     }
 
+    pub fn download_preset_sounds(&mut self, cx: &mut Context<Self>) {
+        if self.preset_sounds_downloading {
+            return;
+        }
+        let dest = PathBuf::from(&self.config.soundpad_dir);
+        if dest.as_os_str().is_empty() {
+            return;
+        }
+        self.preset_sounds_downloading = true;
+        let s = self.strings();
+        self.banner_notice = Some(BannerNotice::info(s.t(
+            "正在下载默认音效…",
+            "Downloading default sound effects…",
+        )));
+        cx.notify();
+        cx.spawn(async move |weak_view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { download_preset_sounds(&dest) })
+                .await;
+            let _ = weak_view.update(cx, |this, cx| {
+                this.preset_sounds_downloading = false;
+                let s = this.strings();
+                this.banner_notice = Some(match result {
+                    Ok(report) => BannerNotice::info(preset_download_notice(s, report)),
+                    Err(error) => BannerNotice::error(format!(
+                        "{} {error}",
+                        s.t("默认音效下载失败。", "Could not download the default sounds.")
+                    )),
+                });
+                this.silent_rescan_sounds(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn open_models_folder(&self) {
         open_folder(&self.config.models_dir);
     }
@@ -1338,5 +1376,24 @@ impl EasyRvcApp {
             }
             cx.notify();
         }
+    }
+}
+
+fn preset_download_notice(s: crate::i18n::Strings, report: PresetDownloadReport) -> String {
+    if s.is_zh() {
+        format!(
+            "默认音效：新下载 {} 个，已存在 {} 个，失败 {} 个",
+            report.downloaded, report.skipped, report.failed
+        )
+    } else if s.is_ja() {
+        format!(
+            "既定効果音：新規 {} 件、既存 {} 件、失敗 {} 件",
+            report.downloaded, report.skipped, report.failed
+        )
+    } else {
+        format!(
+            "Default sounds: {} downloaded, {} already present, {} failed",
+            report.downloaded, report.skipped, report.failed
+        )
     }
 }

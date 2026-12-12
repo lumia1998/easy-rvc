@@ -8,6 +8,7 @@ mod i18n;
 mod i18n_ja;
 mod local_audio;
 mod model_import;
+mod preset_sounds;
 mod runtime_setup;
 mod scanner;
 mod ui;

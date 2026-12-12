@@ -170,6 +170,30 @@ impl EasyRvcApp {
                 h_flex()
                     .items_center()
                     .gap(px(8.0))
+                    .child({
+                        let downloading = self.preset_sounds_downloading;
+                        let mut btn = action_button(
+                            "sfx-download-presets",
+                            sp,
+                            ActionTone::Soft,
+                            Some(IconName::Download),
+                            if downloading {
+                                s.t("下载中", "Downloading")
+                            } else {
+                                s.t("默认音效", "Default Sounds")
+                            },
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                if !downloading {
+                                    this.download_preset_sounds(cx);
+                                }
+                            }),
+                        );
+                        if downloading {
+                            btn = btn.opacity(0.55).cursor_default();
+                        }
+                        btn
+                    })
                     .child(action_button(
                         "sfx-open-dir",
                         sp,
@@ -413,10 +437,34 @@ impl EasyRvcApp {
                 .child(
                     h_flex()
                         .gap(px(8.0))
+                        .child({
+                            let downloading = self.preset_sounds_downloading;
+                            let mut btn = pill_button(
+                                "sfx-download-presets-empty",
+                                sp,
+                                PillTone::Accent,
+                                Some(IconName::Download),
+                                if downloading {
+                                    s.t("下载中", "Downloading")
+                                } else {
+                                    s.t("拉取默认音效", "Get Default Sounds")
+                                },
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    if !downloading {
+                                        this.download_preset_sounds(cx);
+                                    }
+                                }),
+                            );
+                            if downloading {
+                                btn = btn.opacity(0.55).cursor_default();
+                            }
+                            btn
+                        })
                         .child(pill_button(
                             "sfx-pick-folder-empty",
                             sp,
-                            PillTone::Accent,
+                            PillTone::Secondary,
                             Some(IconName::FolderOpen),
                             s.t("选择音效目录", "Choose Folder"),
                             false,
