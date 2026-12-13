@@ -513,7 +513,6 @@ class VoiceChanger:
             return None
         if pipe.f0_method not in ("fcpe", "rmvpe"):
             return None
-        pipe.prepare_index(index_rate)
         if index_rate > 0 and pipe.index.loaded and not pipe.index.is_gpu:
             self._unified_graph_cache = None
             return None
@@ -630,6 +629,7 @@ class VoiceChanger:
         volume_envelope: float = 1,
         audio_16k: np.ndarray = None,
     ):
+        self.prepare_index(index_rate)
         block_size = audio_input.shape[0]
         unified = self._try_unified_graph(
             audio_input,
@@ -699,13 +699,8 @@ class VoiceChanger:
         self.sola_buffer.zero_()
         self._tail_remaining = 0
 
-    def close(self):
-        """Release captured unified/SOLA & pipeline CUDA/HIP graphs to free GPU memory immediately."""
-        if str(self.device).startswith("cuda") and torch.cuda.is_available():
-            try:
-                torch.cuda.synchronize(self.device)
-            except Exception:
-                pass
+    def _release_graphs(self):
+        """Drop users of the pipeline pool before replacing any captured storage."""
         for attr, idx in (("_unified_graph_cache", 1), ("_sola_graph_cache", 2)):
             cache = getattr(self, attr, None)
             setattr(self, attr, None)
@@ -716,15 +711,13 @@ class VoiceChanger:
                         graph.reset()
                     except Exception:
                         pass
+
+    def close(self):
         if self.vc_model is not None and self.vc_model.pipeline is not None:
-            self.vc_model.pipeline.close()
+            self.vc_model.pipeline.close(before_release=self._release_graphs)
 
     def prepare_index(self, rate):
-        pipe = self.vc_model.pipeline
-        generation = pipe.index_generation
-        pipe.prepare_index(rate)
-        if generation != pipe.index_generation:
-            self._unified_graph_cache = None
+        self.vc_model.pipeline.prepare_index(rate, before_release=self._release_graphs)
 
     def warmup(self, progress_cb=None, cancel_event=None, **kwargs):
         """Warm the full inference path before accepting microphone blocks."""

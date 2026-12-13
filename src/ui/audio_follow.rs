@@ -1,6 +1,6 @@
 use super::app_view::EasyRvcApp;
 use super::state::{BannerAction, BannerNotice, SettingsSection};
-use crate::engine_bridge::EngineTelemetry;
+use crate::engine_bridge::{EngineTelemetry, ModelLoadState, RebindState};
 use crate::win_audio::{
     AudioEndpoint, AudioEnvironment, RoleDefaults, apply_recording_route, capture_recording_route,
     inspect_audio_environment,
@@ -17,8 +17,17 @@ struct Selection {
     lost: bool,
 }
 
+struct PendingSwitch {
+    request: u64,
+    kind: &'static str,
+    target: Option<AudioEndpoint>,
+    since: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct MicFollow {
+    pending: Option<PendingSwitch>,
+    restart: bool,
     desktop: Option<String>,
     vr: Option<String>,
     // A streaming client can seize the mic just before SteamVR appears.
@@ -35,6 +44,10 @@ pub(super) struct MicFollow {
 }
 
 impl MicFollow {
+    pub(super) fn from_desktop(desktop: Option<String>) -> Self {
+        Self { desktop, ..Default::default() }
+    }
+
     pub(super) fn reset_session(&mut self) {
         self.active = None;
         self.vr = None;
@@ -43,12 +56,14 @@ impl MicFollow {
         self.steamvr = false;
         self.missing_since = None;
         self.last_retry = None;
+        self.pending = None;
+        self.restart = false;
         self.request_refresh();
     }
 
     pub(super) fn remember_desktop(&mut self, env: &AudioEnvironment) {
         if self.active.is_none() && !env.steamvr_running {
-            if let Some(mic) = env.default_physical_mic().filter(|m| !m.is_vr_mic()) {
+            if let Some(mic) = env.default_physical_mic().filter(|m| m.is_default && !m.is_vr_mic()) {
                 self.desktop = Some(mic.id.clone());
             }
         }
@@ -131,7 +146,56 @@ impl MicFollow {
 }
 
 impl EasyRvcApp {
+    pub(super) fn persist_desktop_mic(&mut self) {
+        if let Some(id) = self.mic_follow.desktop.as_ref() {
+            if self.config.last_desktop_mic.as_ref() != Some(id) {
+                self.config.last_desktop_mic = Some(id.clone());
+                self.config.save();
+            }
+        }
+    }
+
+    fn finish_rebind(&mut self, snap: &EngineTelemetry, cx: &mut Context<Self>) -> bool {
+        let Some(pending) = self.mic_follow.pending.take() else { return false };
+        if pending.request != snap.request_id() || !self.enabled || !snap.connected {
+            return false;
+        }
+        match snap.rebind {
+            RebindState::Pending if pending.since.elapsed() < Duration::from_secs(5) => {
+                self.mic_follow.pending = Some(pending);
+                return true;
+            }
+            RebindState::Bound => {
+                if pending.kind == "input" {
+                    if let Some(mic) = pending.target {
+                        let monitor = self.mic_follow.monitor.take();
+                        self.mic_follow.started(&mic, &self.audio_env, self.config.preferred_input_device.is_none());
+                        self.mic_follow.monitor = monitor;
+                        self.persist_desktop_mic();
+                    }
+                } else if pending.kind == "monitor" {
+                    self.mic_follow.monitor = pending.target.map(|d| d.id);
+                }
+                self.mic_follow.request_refresh();
+            }
+            status => {
+                // A stale PortAudio device table requires full re-enumeration.
+                // Never tear down a working cable because only monitoring failed.
+                self.mic_follow.restart = (pending.kind != "monitor" || self.preview_only)
+                    && (!snap.running || matches!(status, RebindState::Failed { refresh: true } | RebindState::Pending));
+                if !self.mic_follow.restart {
+                    self.mic_follow.next_check = Some(Instant::now() + Duration::from_secs(3));
+                }
+            }
+        }
+        cx.notify();
+        false
+    }
+
     pub(super) fn poll_audio_devices(&mut self, snap: &EngineTelemetry, cx: &mut Context<Self>) {
+        if self.finish_rebind(snap, cx) {
+            return;
+        }
         let lost = snap.lost_device.is_some();
         if !lost && (!self.enabled || !snap.running || self.pending_audio_start.is_some()) {
             return;
@@ -170,9 +234,11 @@ impl EasyRvcApp {
         } else {
             RoleDefaults::default()
         };
-        let monitor_enabled = self.preview_only || self.config.monitor_enabled;
-        let changed = self.mic_follow.active != input
-            || (monitor_enabled && self.mic_follow.monitor != monitor);
+        let monitor_enabled = self.preview_only || self.config.monitor_enabled || self.config.sfx_monitor;
+        let snap = self.engine.snapshot();
+        let stalled = monitor_enabled && snap.monitor_stalled;
+        let input_changed = self.mic_follow.active != input;
+        let changed = input_changed || stalled || (monitor_enabled && self.mic_follow.monitor != monitor);
         let can_start = self.enabled && input.is_some()
             && if self.preview_only { monitor.is_some() } else { env.has_vbcable() };
         let missing = self.mic_follow.active.as_ref().is_some_and(|id| {
@@ -190,7 +256,7 @@ impl EasyRvcApp {
             monitor: if monitor_enabled { monitor } else { None },
             reclaim: reclaim.clone(),
             steamvr: env.steamvr_running,
-            lost,
+            lost: lost || stalled,
         }, monitor_enabled);
         if self.audio_env != env {
             self.audio_env = env;
@@ -217,10 +283,40 @@ impl EasyRvcApp {
             return;
         }
 
-        let recent_retry = self.mic_follow.last_retry.is_some_and(|t| t.elapsed() < Duration::from_secs(10));
-        if can_start && !(lost && recent_retry) {
+        if can_start {
+            // Pace repeat losses instead of immediately disabling voice when
+            // SteamVR flaps twice within ten seconds.
+            if lost && self.mic_follow.last_retry.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                return;
+            }
             if lost {
                 self.mic_follow.last_retry = Some(Instant::now());
+            }
+            let kind = match snap.lost_device.as_deref() {
+                Some("output") => "output",
+                Some("input") => "input",
+                Some("monitor") => "monitor",
+                _ if input_changed => "input",
+                _ => "monitor",
+            };
+            let target = match kind {
+                "input" => self.effective_input_mic(),
+                "output" => self.audio_env.vbcable_render.as_ref(),
+                _ => self.audio_env.default_physical_speaker(),
+            }.cloned();
+            if kind == "monitor" && !self.preview_only && snap.running && snap.model_load != ModelLoadState::Ready {
+                return;
+            }
+            if !std::mem::take(&mut self.mic_follow.restart) && snap.model_load == ModelLoadState::Ready {
+                if let Ok(request) = self.engine.rebind_audio(snap.request_id(), kind, target.as_ref()) {
+                    self.mic_follow.pending = Some(PendingSwitch {
+                        request, kind, target, since: Instant::now(),
+                    });
+                    return;
+                }
+                if kind == "monitor" && !self.preview_only && snap.running {
+                    return;
+                }
             }
             let started = if self.preview_only {
                 self.start_audio_pipeline_inner(true, false, None, cx)

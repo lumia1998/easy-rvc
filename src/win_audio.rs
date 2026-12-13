@@ -10,6 +10,8 @@ pub(crate) type RoleDefaults = [Option<String>; 3];
 pub struct MicRouteBackup {
     cable_id: String,
     previous: RoleDefaults,
+    #[serde(default)]
+    streaming: [bool; 3],
 }
 
 impl MicRouteBackup {
@@ -29,7 +31,25 @@ impl MicRouteBackup {
                 backup.previous[index] = initial[index].clone();
             }
         }
+        backup.streaming = env.vr_roles(&backup.previous).map(|id| id.is_some());
         backup
+    }
+
+    pub fn restore_targets(&self, env: &AudioEnvironment, desktop: Option<&str>) -> Self {
+        let mut targets = self.clone();
+        let desk = env.desktop_mic(desktop);
+        for (i, saved) in self.previous.iter().enumerate() {
+            let Some(id) = saved else { continue };
+            let endpoint = env.capture_devices.iter().find(|d| d.id == *id);
+            if self.streaming[i] || endpoint.is_some_and(AudioEndpoint::is_vr_mic) {
+                if !env.steamvr_running || endpoint.is_none() {
+                    if let Some(mic) = desk {
+                        targets.previous[i] = Some(mic.id.clone());
+                    }
+                }
+            }
+        }
+        targets
     }
 
     pub fn restrict_to(&mut self, confirmed: &RoleDefaults) {
@@ -41,7 +61,7 @@ impl MicRouteBackup {
     }
 
     pub fn from_legacy(cable_id: String, original: &str) -> Self {
-        Self { cable_id, previous: std::array::from_fn(|_| Some(original.into())) }
+        Self { cable_id, previous: std::array::from_fn(|_| Some(original.into())), streaming: [false; 3] }
     }
 }
 
@@ -125,6 +145,19 @@ impl AudioEnvironment {
         })
     }
 
+    pub fn desktop_mic(&self, remembered: Option<&str>) -> Option<&AudioEndpoint> {
+        let physical = || self.capture_devices.iter().filter(|d| {
+            !d.is_virtual_cable && !d.is_vr_mic() && !is_hard_dummy_capture(&d.name)
+        });
+        physical().find(|d| Some(d.id.as_str()) == remembered)
+            .or_else(|| physical().find(|d| d.is_default))
+            .or_else(|| {
+                let token = device_hardware_token(&self.default_physical_speaker()?.name)?;
+                physical().find(|d| device_hardware_token(&d.name).as_deref() == Some(&token))
+            })
+            .or_else(|| physical().next())
+    }
+
     pub fn default_physical_mic(&self) -> Option<&AudioEndpoint> {
         self.auto_mic(None, None)
     }
@@ -163,12 +196,7 @@ impl AudioEnvironment {
             return remembered;
         }
         default.filter(|d| !d.is_vr_mic())
-            .or(remembered)
-            .or_else(|| {
-                let token = device_hardware_token(&self.default_physical_speaker()?.name)?;
-                desk().find(|d| device_hardware_token(&d.name).as_deref() == Some(&token))
-            })
-            .or_else(|| desk().next())
+            .or_else(|| self.desktop_mic(desktop))
             .or(current)
             .or(default)
             .or_else(|| usable().next())
@@ -705,7 +733,7 @@ mod win_impl {
             let _com = ComApartment::enter();
             let (enumerator, _) = audio_interfaces()?;
             let previous = role_defaults(&enumerator, eCapture)?;
-            Ok(MicRouteBackup { cable_id, previous })
+            Ok(MicRouteBackup { cable_id, previous, streaming: [false; 3] })
         }
     }
 
@@ -1127,6 +1155,7 @@ mod tests {
         let vr = AudioEndpoint { id: "vd".into(), name: "Virtual Desktop Audio".into(), ..desktop.clone() };
         let mut env = AudioEnvironment { capture_devices: vec![desktop, vr], ..Default::default() };
         let mut route = MicRouteBackup {
+            streaming: [false; 3],
             cable_id: "cable".into(),
             previous: [Some("custom".into()), Some("vd".into()), Some("vd".into())],
         };
@@ -1141,6 +1170,37 @@ mod tests {
             id: "other".into(), name: "Other default".into(), is_default: true, is_virtual_cable: false,
         });
         assert_eq!(env.auto_mic(Some("desk"), Some("vd")).unwrap().id, "desk");
+    }
+
+    #[test]
+    fn vr_first_and_crash_recovery_only_retarget_owned_streaming_roles() {
+        let endpoint = |id: &str, name: &str| AudioEndpoint {
+            id: id.into(), name: name.into(), is_default: false, is_virtual_cable: false,
+        };
+        for name in ["PicoStreamingMicrophone", "Virtual Desktop Audio", "Oculus", "ALVR", "Steam Streaming"] {
+            let mut env = AudioEnvironment {
+                steamvr_running: true,
+                capture_devices: vec![endpoint("other", "Webcam"), endpoint("desk", "HyperX Cloud III"),
+                                      endpoint("vr", name)],
+                ..Default::default()
+            };
+            let initial = [Some("vr".into()), Some("other".into()), Some("vr".into())];
+            let route = MicRouteBackup {
+                cable_id: "cable".into(), previous: initial.clone(), streaming: [false; 3],
+            }.for_restore(&initial, &env);
+            assert_eq!(route.restore_targets(&env, Some("desk")).previous, initial);
+            let record = serde_json::to_string(&route).unwrap();
+            let recovered: MicRouteBackup = serde_json::from_str(&record).unwrap();
+            env.steamvr_running = false;
+            for _ in 0..2 {
+                let targets = recovered.restore_targets(&env, Some("desk"));
+                assert_eq!(targets.previous, [Some("desk".into()), Some("other".into()), Some("desk".into())]);
+                let current = [Some("cable".into()), Some("cable".into()), Some("user-change".into())];
+                assert_eq!(defaults_to_restore(&targets.previous, &current, "cable").collect::<Vec<_>>(),
+                           [(0, "desk"), (1, "other")]);
+                env.capture_devices.retain(|d| d.id != "vr");
+            }
+        }
     }
 
     #[test]

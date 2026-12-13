@@ -168,6 +168,14 @@ impl EasyRvcApp {
                 .map(|m| m.pth_path.to_string_lossy().to_string());
             config_dirty = true;
         }
+        let mut mic_follow = super::audio_follow::MicFollow::from_desktop(config.last_desktop_mic.clone());
+        if !audio_env.steamvr_running {
+            if let Some(mic) = audio_env.default_physical_mic().filter(|m| m.is_default && !m.is_vr_mic()) {
+                config_dirty |= config.last_desktop_mic.as_ref() != Some(&mic.id);
+                config.last_desktop_mic = Some(mic.id.clone());
+                mic_follow.remember_desktop(&audio_env);
+            }
+        }
         if config_dirty {
             config.save();
         }
@@ -357,7 +365,7 @@ impl EasyRvcApp {
             soundpad_output: initial_soundpad_output,
             soundpad_app_output: None,
             standalone_soundpad_mic: false,
-            mic_follow: Default::default(),
+            mic_follow,
             next_app_output_check: Instant::now(),
             direct_app_check_in_flight: false,
             app_audio_generation: 0,
@@ -605,6 +613,7 @@ impl EasyRvcApp {
         let rt_snap = self.runtime_manager.snapshot();
         let prev_phase = self.runtime_setup.phase;
         let mut rt_changed = rt_snap.phase != prev_phase
+            || rt_snap.candidates.len() != self.runtime_setup.candidates.len()
             || rt_snap.error != self.runtime_setup.error
             || rt_snap.elapsed_secs != self.runtime_setup.elapsed_secs
             || rt_snap.last_log != self.runtime_setup.last_log
@@ -885,12 +894,10 @@ impl EasyRvcApp {
     pub(super) fn route_microphone(&mut self, cable_capture_id: String) -> Result<(), String> {
         self.config.restore_recording_route()?;
         let backup = capture_recording_route(cable_capture_id)?;
-        self.config.mic_route_backup = Some(if self.enabled {
-            self.audio_env = inspect_audio_environment();
-            backup.for_restore(&self.mic_follow.initial_roles, &self.audio_env)
-        } else {
-            backup.clone()
-        });
+        self.audio_env = inspect_audio_environment();
+        self.config.mic_route_backup = Some(backup.for_restore(
+            &self.mic_follow.initial_roles, &self.audio_env,
+        ));
         if let Err(error) = self.config.save_checked() {
             self.config.mic_route_backup = None;
             return Err(format!("无法保存麦克风恢复记录，默认设备未切换：{error}"));

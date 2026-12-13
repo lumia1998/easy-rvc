@@ -154,10 +154,11 @@ class ModelRateTests(unittest.TestCase):
         pipe._index_rate = 0.0
         weight = pipe._index_weight = torch.zeros(1)
         pipe.index_generation = 1
-        pipe._graph_cache = split = object()
+        pipe._graph_supported = False
+        pipe._graph_cache = split = ("key", Mock(), None)
         vc = object.__new__(VoiceChanger)
         vc.vc_model = types.SimpleNamespace(pipeline=pipe)
-        vc._unified_graph_cache = unified = object()
+        vc._unified_graph_cache = unified = ("key", Mock(), None)
         for rate in (0.1, 0.8, 0.55, 0.25):
             vc.prepare_index(rate)
             self.assertIs(pipe._index_weight, weight)
@@ -171,6 +172,32 @@ class ModelRateTests(unittest.TestCase):
         self.assertEqual(pipe.index_generation, 2)
         self.assertIsNone(pipe._graph_cache)
         self.assertIsNone(vc._unified_graph_cache)
+        split[1].reset.assert_called_once()
+        unified[1].reset.assert_called_once()
+
+    def test_pool_retired_before_index_replacement_and_failure_falls_back(self):
+        from unittest.mock import Mock, patch
+        from rvc.realtime.pipeline import Realtime_Pipeline
+
+        events = []
+        pipe = object.__new__(Realtime_Pipeline)
+        pipe.device, pipe.dtype = "cuda", torch.float32
+        pipe._graph_supported, pipe._graph_pool = True, object()
+        pipe._index_rate, pipe._index_weight = .5, torch.ones(1)
+        pipe.index_generation = 1
+        pipe._graph_cache = ("key", Mock(reset=lambda: events.append("split")), None)
+        pipe.index = types.SimpleNamespace(load_attempted=True, load=Mock(),
+                                           unload=lambda: events.append("unload"))
+        with patch("torch.cuda.synchronize", side_effect=lambda _: events.append("sync")), \
+             patch("torch.cuda.graph_pool_handle", side_effect=[("fresh",), RuntimeError("pool")]):
+            pipe.prepare_index(0, before_release=lambda: events.append("unified"))
+            self.assertEqual(events, ["sync", "unified", "split", "unload"])
+            self.assertEqual(pipe._graph_pool, ("fresh",))
+            pipe.index.load_attempted = False
+            pipe.prepare_index(.5)
+            self.assertFalse(pipe._graph_supported)
+            self.assertIsNone(pipe._graph_pool)
+            self.assertEqual(pipe.index_generation, 3)
 
     def test_huggingface_url_candidates_honors_mirror_and_fallbacks(self):
         import os

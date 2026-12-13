@@ -184,6 +184,7 @@ impl EasyRvcApp {
             );
         let can_rescan = !self.runtime_ready && !phase.is_busy();
         let can_pick = self.can_pick_runtime_python();
+        let show_candidates = (probing || needs_install) && !self.runtime_setup.candidates.is_empty();
 
         let (tone, status) = if self.runtime_ready {
             (StatusTone::Positive, s.t("已就绪", "Ready"))
@@ -193,6 +194,8 @@ impl EasyRvcApp {
             (StatusTone::Accent, s.t("全盘扫描中", "Scanning Disks"))
         } else if installing {
             (StatusTone::Accent, s.t("安装中", "Installing"))
+        } else if needs_install && show_candidates {
+            (StatusTone::Accent, s.t("已找到可复用环境", "Reusable Python found"))
         } else if needs_install {
             (StatusTone::Notice, s.t("未检测到依赖", "Not Installed"))
         } else if phase == SetupPhase::Failed {
@@ -427,7 +430,30 @@ impl EasyRvcApp {
                     .text_color(sp.text_muted)
                     .child(detail)
             }))
-            .children((needs_install && self.gpu_plan.recommended.is_some()).then(|| {
+            .children(show_candidates.then(|| {
+                v_flex().w_full().gap(px(8.0))
+                    .child(div().text_size(px(12.0)).text_color(sp.text_secondary).child(
+                        s.t("仅在独立环境中补齐以下依赖，不修改原环境。", "Missing packages will be installed in a separate environment.")
+                    ))
+                    .children(self.runtime_setup.candidates.iter().enumerate().map(|(idx, candidate)| {
+                        let python = candidate.python.clone();
+                        let backend = match candidate.backend {
+                            crate::runtime_setup::RuntimeBackend::Rocm => "ROCm",
+                            _ => "CUDA",
+                        };
+                        h_flex().w_full().items_center().gap(px(8.0))
+                            .child(v_flex().flex_1().min_w_0().text_size(px(12.0))
+                                .child(div().w_full().truncate().text_color(sp.text_primary)
+                                    .child(format!("{backend} · {} · {}", candidate.torch_version, python.display())))
+                                .child(div().text_color(sp.text_secondary).child(candidate.missing.join(", "))))
+                            .child(div().flex_shrink_0().child(action_button(
+                                ("reuse-runtime-python", idx * 16 + slot), sp, ActionTone::Soft, None,
+                                s.t("立即复用", "Reuse now"), false,
+                                cx.listener(move |this, _, _, cx| this.reuse_candidate(python.clone(), cx)),
+                            )))
+                    }))
+            }))
+            .children((needs_install && !show_candidates && self.gpu_plan.recommended.is_some()).then(|| {
                 let msg = if self.runtime_setup.scan_skipped {
                     s.t(
                         "已跳过本地查找。可直接点击下方按钮安装推理依赖，或点击「重新扫描」继续搜索本机环境。",

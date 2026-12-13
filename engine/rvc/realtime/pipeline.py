@@ -188,9 +188,16 @@ class Realtime_Pipeline:
             and (is_nvidia_cuda or is_amd_rdna4_hip)
             and not graphs_disabled
         )
-        self._graph_pool = (
-            torch.cuda.graph_pool_handle() if self._graph_supported else None
-        )
+        self._new_graph_pool()
+
+    def _new_graph_pool(self):
+        self._graph_pool = None
+        if self._graph_supported:
+            try:
+                self._graph_pool = torch.cuda.graph_pool_handle()
+            except (RuntimeError, AttributeError) as exc:
+                self._graph_supported = False
+                print(f"[!] Graph pool unavailable; using eager inference: {exc}", flush=True)
 
     def setup_f0(self, f0_method: str = "fcpe", cancel_event=None):
         if not self.use_f0:
@@ -385,20 +392,24 @@ class Realtime_Pipeline:
                 )
         return out_audio
 
-    def prepare_index(self, index_rate):
-        """Update blend weight in place. Only replacing index buffers invalidates a graph."""
+    def prepare_index(self, index_rate, before_release=None):
+        """Change weights in place; index storage changes own a new graph pool."""
         if index_rate != self._index_rate:
             self._index_weight.fill_(index_rate)
             self._index_rate = index_rate
-        if index_rate <= 0:
-            if self.index.load_attempted:
-                self._graph_cache = None
-                self.index.unload()
-                self.index_generation += 1
-        elif not self.index.load_attempted:
-            self._graph_cache = None
+        enabled = index_rate > 0
+        if enabled == self.index.load_attempted:
+            return
+
+        # A HIP private pool handle cannot be reused after the last graph
+        # relinquishes it. Drain outstanding replays before freeing the index.
+        self._release_graphs(before_release)
+        self.index_generation += 1
+        if enabled:
             self.index.load(device=self.device, dtype=self.dtype)
-            self.index_generation += 1
+        else:
+            self.index.unload()
+        self._new_graph_pool()
 
     def voice_conversion(self, audio, pitch, pitchf, f0_up_key=0, **options):
         self._f0_scale.fill_(2.0 ** (f0_up_key / 12.0))
@@ -471,13 +482,11 @@ class Realtime_Pipeline:
         self._graph_cache[1].replay()
         return self._graph_cache[2]
 
-    def close(self) -> None:
-        """Explicitly release captured CUDA/HIP graphs and index buffers so VRAM returns to 0."""
-        if str(self.device).startswith("cuda") and torch.cuda.is_available():
-            try:
-                torch.cuda.synchronize(self.device)
-            except Exception:
-                pass
+    def _release_graphs(self, before_release=None):
+        if self._graph_supported:
+            torch.cuda.synchronize(self.device)
+        if before_release is not None:
+            before_release()
         cache = self._graph_cache
         self._graph_cache = None
         if cache is not None:
@@ -487,9 +496,12 @@ class Realtime_Pipeline:
                     graph.reset()
                 except Exception:
                     pass
+        self._graph_pool = None
+
+    def close(self, before_release=None) -> None:
+        self._release_graphs(before_release)
         if self.index is not None:
             self.index.unload()
-        self._graph_pool = None
 
 
 def create_pipeline(

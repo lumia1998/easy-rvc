@@ -453,6 +453,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub hotkeys: HotkeyConfig,
     pub preferred_input_device: Option<String>,
+    /// Last usable desktop input, independent of an explicit mic lock and cable backup.
+    pub last_desktop_mic: Option<String>,
     pub close_action: CloseAction,
     #[serde(skip_serializing_if = "Option::is_none")]
     saved_original_mic_id: Option<String>,
@@ -606,6 +608,7 @@ impl Default for AppConfig {
             soundpad_hotkeys: std::array::from_fn(|_| None),
             hotkeys: HotkeyConfig::default(),
             preferred_input_device: None,
+            last_desktop_mic: None,
             close_action: CloseAction::Ask,
             saved_original_mic_id: None,
             mic_route_backup: None,
@@ -759,7 +762,11 @@ impl AppConfig {
             Some(MicRouteBackup::from_legacy(cable.id, original))
         });
         let Some(backup) = backup else { return Ok(()) };
-        win_audio::restore_recording_route(&backup)?;
+        // Also runs on startup after an unclean exit. Re-evaluate only roles
+        // that belonged to a streaming client; the OS write checks cable ownership.
+        let env = win_audio::inspect_audio_environment();
+        let targets = backup.restore_targets(&env, self.last_desktop_mic.as_deref());
+        win_audio::restore_recording_route(&targets)?;
 
         let route = self.mic_route_backup.take();
         let legacy = self.saved_original_mic_id.take();

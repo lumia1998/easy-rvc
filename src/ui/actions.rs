@@ -2,7 +2,7 @@ use crate::config::{CloseAction, DownloadMirror, F0Method, HotkeyConfig, Latency
 use crate::engine_bridge::{EngineBridge, ModelLoadState};
 use crate::i18n::LanguageSetting;
 use crate::model_import::import_paths_into_models_dir;
-use crate::runtime_setup::{available_gib, normalize_runtime_root};
+use crate::runtime_setup::{available_gib, normalize_runtime_root, SetupPhase};
 use crate::update_check::{ReleaseUpdate, UpdateStatus, launch_installer};
 use crate::preset_sounds::{PresetDownloadReport, download_preset_sounds};
 use crate::scanner::{VoiceModel, scan_models, scan_sounds};
@@ -1113,6 +1113,16 @@ impl EasyRvcApp {
         self.config.save();
         self.engine.set_hf_endpoint(mirror.hf_endpoint());
         cx.notify();
+    }
+
+    pub(super) fn reuse_candidate(&mut self, python: PathBuf, cx: &mut Context<Self>) {
+        if self.runtime_setup.phase.is_probing() {
+            self.runtime_manager.reuse_during_scan(&python);
+            cx.notify();
+        } else if self.runtime_setup.phase == SetupPhase::NeedsInstall {
+            // A skipped scan may have been idle for hours: recheck before reusing.
+            self.probe_runtime(Some(python), cx);
+        }
     }
 
     pub fn skip_runtime_scan(&mut self, cx: &mut Context<Self>) {

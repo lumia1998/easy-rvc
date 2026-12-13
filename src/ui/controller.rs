@@ -355,6 +355,7 @@ impl EasyRvcApp {
         self.standalone_soundpad_mic = use_virtual_output;
         if let Some(mic) = chosen_mic.filter(|_| enable_rvc) {
             self.mic_follow.started(&mic, &self.audio_env, self.config.preferred_input_device.is_none());
+            self.persist_desktop_mic();
         }
         self.enabled = enable_rvc;
         self.preview_only = preview_only;

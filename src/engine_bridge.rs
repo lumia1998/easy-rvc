@@ -48,8 +48,19 @@ pub enum EngineStatus {
     Error(String),
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RebindState {
+    #[default]
+    Idle,
+    Pending,
+    Bound,
+    Failed { refresh: bool },
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineTelemetry {
+    pub rebind: RebindState,
+    pub monitor_stalled: bool,
     pub connected: bool,
     pub running: bool,
     pub model_load: ModelLoadState,
@@ -91,6 +102,8 @@ impl Default for EngineTelemetry {
             model_load_started_at: None,
             model_error: None,
             engine_crashed: false,
+            rebind: RebindState::Idle,
+            monitor_stalled: false,
             lost_device: None,
             input_device: None,
             monitor_device: None,
@@ -154,7 +167,7 @@ pub struct StartEngineParams {
 
 struct ChildHandle {
     child: Child,
-    stdin_tx: Sender<String>,
+    stdin_tx: Sender<Value>,
     writer_failed: Arc<AtomicBool>,
 }
 
@@ -313,14 +326,15 @@ impl EngineBridge {
         }
 
         // Dedicated non-blocking stdin writer thread so UI calls never stall on pipe backpressure.
-        let (stdin_tx, stdin_rx) = mpsc::channel::<String>();
+        let (stdin_tx, stdin_rx) = mpsc::channel::<Value>();
         let writer_failed = Arc::new(AtomicBool::new(false));
         let writer_failed_bg = Arc::clone(&writer_failed);
         std::thread::Builder::new()
             .name("engine-stdin-writer".into())
             .spawn(move || {
                 let mut stdin = stdin;
-                while let Ok(line) = stdin_rx.recv() {
+                let mut pending = None;
+                while let Some(line) = Self::next_command(&stdin_rx, &mut pending) {
                     if writeln!(stdin, "{line}").is_err() || stdin.flush().is_err() {
                         writer_failed_bg.store(true, Ordering::Release);
                         break;
@@ -410,6 +424,8 @@ impl EngineBridge {
             }
             let was_in_use = t.running || t.starting || t.lost_device.is_some();
             t.connected = false;
+            t.rebind = RebindState::Idle;
+            t.monitor_stalled = false;
             t.lost_device = None;
             t.running = false;
             t.starting = false;
@@ -457,10 +473,10 @@ impl EngineBridge {
             return;
         }
         let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
-        // A lost stream is terminal. A fresh start or explicit stop advances
-        // the request number and clears lost_device before dispatch.
-        if (kind == "device_lost" && (request != Some(t.request_id) || !(t.running || t.starting)))
-            || (t.lost_device.is_some() && !matches!(kind, "log" | "ready" | "error"))
+        let rebind_ack = matches!(kind, "audio_rebound" | "audio_rebind_failed");
+        if (rebind_ack && (t.rebind != RebindState::Pending || request != Some(t.request_id)))
+            || (kind == "device_lost" && (request != Some(t.request_id) || !(t.running || t.starting)))
+            || (t.lost_device.is_some() && !rebind_ack && !matches!(kind, "log" | "ready" | "error"))
         {
             return;
         }
@@ -499,6 +515,32 @@ impl EngineBridge {
                     t.sfx_finished = !t.sfx_playing;
                 }
             }
+            "audio_rebound" => {
+                t.rebind = RebindState::Bound;
+                t.running = true;
+                t.lost_device = None;
+                let name = v.get("name").and_then(Value::as_str).map(str::to_owned);
+                match v.get("device").and_then(Value::as_str) {
+                    Some("input") => t.input_device = name,
+                    Some("monitor") => {
+                        t.monitor_device = name;
+                        t.monitor_stalled = false;
+                    }
+                    _ => {}
+                }
+            }
+            "audio_rebind_failed" => {
+                t.rebind = RebindState::Failed { refresh: v["refresh"].as_bool().unwrap_or(false) };
+                t.running = v["running"].as_bool().unwrap_or(false);
+                if !t.running {
+                    t.lost_device = Some(v["device"].as_str().unwrap_or("input").to_owned());
+                }
+                t.last_error = v["message"].as_str().map(str::to_owned);
+                t.error_seq += 1;
+            }
+            "monitor_status" if request == Some(t.request_id) => {
+                t.monitor_stalled = v["stalled"].as_bool().unwrap_or(false);
+            }
             "device_lost" => {
                 t.lost_device = Some(v.get("device").and_then(Value::as_str).unwrap_or("audio").into());
                 t.running = false;
@@ -509,7 +551,9 @@ impl EngineBridge {
                 t.sfx_playing = false;
                 t.sfx_finished = false;
                 t.sfx_path = None;
-                t.model_load = ModelLoadState::Idle;
+                if v["retained"].as_bool() != Some(true) {
+                    t.model_load = ModelLoadState::Idle;
+                }
                 t.model_stage_detail = None;
                 t.model_load_started_at = None;
             }
@@ -603,6 +647,11 @@ impl EngineBridge {
                     .and_then(|x| x.as_str())
                     .map(|s| s.to_string());
             }
+            "sfx_finished" if current_sound && request == Some(t.request_id) => {
+                t.sfx_playing = false;
+                t.sfx_path = None;
+                t.sfx_finished = true;
+            }
             "sfx_failed" if current_sound => {
                 t.sfx_playing = false;
                 t.sfx_path = None;
@@ -644,14 +693,31 @@ impl EngineBridge {
         Self::write_command(h, payload)
     }
 
+    // Coalesce only adjacent slider updates already queued behind pipe
+    // backpressure. Never cross a start, rebind, stop or playback boundary.
+    fn next_command(rx: &mpsc::Receiver<Value>, pending: &mut Option<Value>) -> Option<Value> {
+        let mut value = pending.take().or_else(|| rx.recv().ok())?;
+        if value["cmd"] == "update" {
+            for next in rx.try_iter().take(63) {
+                if next["cmd"] != "update" {
+                    *pending = Some(next);
+                    break;
+                }
+                if let (Some(fields), Value::Object(patch)) = (value.as_object_mut(), next) {
+                    fields.extend(patch);
+                }
+            }
+        }
+        Some(value)
+    }
+
     fn write_command(handle: &mut ChildHandle, payload: Value) -> Result<(), String> {
         if handle.writer_failed.load(Ordering::Acquire) {
             return Err("Failed to send command to engine: stdin writer closed".into());
         }
-        let line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
         handle
             .stdin_tx
-            .send(line)
+            .send(payload)
             .map_err(|e| format!("Failed to queue engine command: {e}"))
     }
 
@@ -676,6 +742,8 @@ impl EngineBridge {
             t.sfx_finished = false;
             t.model_error = None;
             t.engine_crashed = false;
+            t.rebind = RebindState::Idle;
+            t.monitor_stalled = false;
             t.lost_device = None;
             t.model_stage_detail = None;
             t.model_load_started_at = if has_model { Some(Instant::now()) } else { None };
@@ -724,6 +792,30 @@ impl EngineBridge {
             }
         }
         result.map(|()| request_id)
+    }
+
+    pub fn rebind_audio(
+        &self,
+        previous: u64,
+        kind: &str,
+        target: Option<&crate::win_audio::AudioEndpoint>,
+    ) -> Result<u64, String> {
+        let mut guard = self.handle.lock().map_err(|_| "IPC 锁异常".to_string())?;
+        let handle = guard.as_mut().ok_or("音频引擎未启动")?;
+        let mut state = self.telemetry.lock().map_err(|_| "IPC 锁异常".to_string())?;
+        if state.request_id != previous || !state.connected || state.rebind == RebindState::Pending
+            || state.model_load != ModelLoadState::Ready
+        {
+            return Err("Audio session changed".into());
+        }
+        let request = previous + 1;
+        Self::write_command(handle, json!({
+            "cmd": "rebind_audio", "request_id": request, "previous_request_id": previous,
+            "device": kind, "name": target.map(|d| &d.name), "endpoint_id": target.map(|d| &d.id),
+        }))?;
+        state.request_id = request;
+        state.rebind = RebindState::Pending;
+        Ok(request)
     }
 
     pub fn update_live(&self, patch: Value) {
@@ -922,6 +1014,8 @@ impl EngineBridge {
             t.request_id += 1;
             t.sfx_playback_id += 1;
             t.running = false;
+            t.rebind = RebindState::Idle;
+            t.monitor_stalled = false;
             t.lost_device = None;
             t.starting = false;
             t.input_device = None;
@@ -1013,6 +1107,110 @@ impl Drop for EngineBridge {
 mod tests {
     use super::*;
     use crate::runtime_setup::check_venv_home_valid;
+
+    #[test]
+    #[ignore = "set EASY_RVC_QA_PYTHON to a Python with the audio test dependencies"]
+    fn integration_json_lines_with_simulated_portaudio() {
+        let python = std::env::var_os("EASY_RVC_QA_PYTHON").expect("missing integration interpreter");
+        let mut child = Command::new(python).current_dir("engine")
+            .env("PYTHONUTF8", "1")
+            .args(["-B", "-c", r#"
+import server, sys
+sys.path.insert(0, "tests")
+from test_realtime_audio import RealtimeAudioTests
+sys.modules["sounddevice"] = RealtimeAudioTests.fake_sd()
+server.main()
+"#])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let pid = child.id();
+        let mut input = child.stdin.take().unwrap();
+        for packet in [
+            json!({"cmd":"start","request_id":1}),
+            json!({"cmd":"update","index_rate":0}),
+            json!({"cmd":"rebind_audio","request_id":2,"previous_request_id":1,"device":"input","name":"USB Mic"}),
+            json!({"cmd":"rebind_audio","request_id":3,"previous_request_id":2,"device":"input","name":"absent"}),
+            json!({"cmd":"stop","request_id":4}),
+            json!({"cmd":"quit"}),
+        ] {
+            writeln!(input, "{packet}").unwrap();
+        }
+        drop(input);
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let state = Arc::new(Mutex::new(EngineTelemetry {
+            process_id: Some(pid), request_id: 1, ..EngineTelemetry::default()
+        }));
+        let mut seen = vec![];
+        for line in String::from_utf8(result.stdout).unwrap().lines() {
+            let event: Value = serde_json::from_str(line).unwrap();
+            let kind = event["type"].as_str().unwrap();
+            assert_ne!(kind, "error", "{event}");
+            if matches!(kind, "audio_rebound" | "audio_rebind_failed") {
+                let mut st = state.lock().unwrap();
+                st.request_id += 1;
+                st.rebind = RebindState::Pending;
+            } else if event["stopped_ack"] == true {
+                state.lock().unwrap().request_id = 4;
+            }
+            EngineBridge::apply_event(&state, pid, &event);
+            let st = state.lock().unwrap();
+            if matches!(kind, "audio_rebound" | "audio_rebind_failed") {
+                assert!(st.running);
+                seen.push(st.rebind);
+            }
+        }
+        assert_eq!(seen, [RebindState::Bound, RebindState::Failed { refresh: true }]);
+        assert_eq!(state.lock().unwrap().stop_ack_request_id(), 4);
+    }
+
+    #[test]
+    fn pending_updates_merge_by_field_but_do_not_cross_rebind() {
+        let (tx, rx) = mpsc::channel();
+        for packet in [
+            json!({"cmd":"update","index_rate":0.4,"pitch":1}),
+            json!({"cmd":"update","pitch":3}),
+            json!({"cmd":"rebind_audio","request_id":14}),
+            json!({"cmd":"update","pitch":9}),
+        ] { tx.send(packet).unwrap(); }
+        drop(tx);
+        let mut pending = None;
+        assert_eq!(EngineBridge::next_command(&rx, &mut pending).unwrap(),
+                   json!({"cmd":"update","index_rate":0.4,"pitch":3}));
+        assert_eq!(EngineBridge::next_command(&rx, &mut pending).unwrap()["request_id"], 14);
+        assert_eq!(EngineBridge::next_command(&rx, &mut pending).unwrap()["pitch"], 9);
+        assert!(EngineBridge::next_command(&rx, &mut pending).is_none());
+    }
+
+    #[test]
+    fn retained_model_rebind_and_finish_require_matching_session_and_clip() {
+        let t = Arc::new(Mutex::new(EngineTelemetry {
+            process_id: Some(42), request_id: 12, running: true,
+            model_load: ModelLoadState::Ready, sfx_playback_id: 3,
+            ..EngineTelemetry::default()
+        }));
+        let send = |event: Value| EngineBridge::apply_event(&t, 42, &event);
+        send(json!({"type":"device_lost","request_id":12,"device":"input","retained":true}));
+        {
+            let mut s = t.lock().unwrap();
+            assert_eq!(s.model_load, ModelLoadState::Ready);
+            s.request_id = 13;
+            s.rebind = RebindState::Pending;
+        }
+        send(json!({"type":"audio_rebound","request_id":12,"name":"old"}));
+        assert!(!t.lock().unwrap().running);
+        send(json!({"type":"audio_rebound","request_id":13,"device":"input","name":"new"}));
+        send(json!({"type":"audio_rebind_failed","request_id":13,"refresh":true}));
+        send(json!({"type":"device_lost","request_id":12,"device":"input"}));
+        send(json!({"type":"sfx_finished","request_id":12,"sfx_playback_id":3}));
+        send(json!({"type":"sfx_finished","request_id":13,"sfx_playback_id":2}));
+        assert!(!t.lock().unwrap().sfx_finished);
+        send(json!({"type":"sfx_finished","request_id":13,"sfx_playback_id":3}));
+        let s = t.lock().unwrap();
+        assert!(s.running && s.lost_device.is_none() && s.sfx_finished);
+        assert_eq!(s.model_load, ModelLoadState::Ready);
+        assert_eq!(s.input_device.as_deref(), Some("new"));
+        assert_eq!(s.stop_ack_request_id(), 0);
+    }
 
     #[test]
     fn lost_stream_is_terminal_but_not_a_stop_ack() {

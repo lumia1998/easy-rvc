@@ -86,6 +86,88 @@ def _safe_process_exit(code: int = 0) -> None:
         os._exit(code)
     sys.exit(code)
 
+_REQUIRED_MODULES = (
+    ("torchaudio", "torchaudio"),
+    ("numpy", "numpy"),
+    ("scipy", "scipy"),
+    ("sounddevice", "sounddevice"),
+    ("soundfile", "soundfile"),
+    ("soxr", "soxr"),
+    ("webrtcvad", "webrtcvad-wheels"),
+    ("faiss", "faiss-cpu"),
+    ("einops", "einops"),
+    ("requests", "requests"),
+    ("torchfcpe", "torchfcpe"),
+    ("local_attention", "local-attention"),
+    ("hyper_connections", "hyper-connections"),
+)
+
+
+def _display_drivers():
+    if sys.platform != "win32":
+        return []
+    import winreg
+
+    drivers = []
+    path = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as group:
+        for i in range(winreg.QueryInfoKey(group)[0]):
+            key = winreg.EnumKey(group, i)
+            if not key.isdigit():
+                continue
+            with winreg.OpenKey(group, key) as adapter:
+                values = {}
+                for field in ("MatchingDeviceId", "DriverDesc", "DriverDate", "DriverVersion"):
+                    with suppress(FileNotFoundError):
+                        values[field] = winreg.QueryValueEx(adapter, field)[0]
+                if values:
+                    drivers.append((key, values))
+    if not drivers:
+        raise OSError("No display driver metadata")
+    return sorted(drivers)
+
+
+def _runtime_fingerprint():
+    """Cheap invalidation check, never a substitute for the first GPU self-test."""
+    import hashlib
+    import importlib.util
+
+    def stamp(path):
+        path = os.path.realpath(path)
+        stat = os.stat(path)
+        return path, stat.st_size, stat.st_mtime_ns
+
+    try:
+        files = [stamp(__file__), stamp(sys.executable), stamp(sys._base_executable)]
+        if sys.prefix != sys.base_prefix:
+            files.append(stamp(os.path.join(sys.prefix, "pyvenv.cfg")))
+        for name, _ in (("torch", "torch"), *_REQUIRED_MODULES):
+            spec = importlib.util.find_spec(name)
+            if spec is None or not spec.origin:
+                return None
+            files.append(stamp(spec.origin))
+            if name == "torch":
+                root = os.path.dirname(spec.origin)
+                files.append(stamp(os.path.join(root, "version.py")))
+                lib = os.path.join(root, "lib")
+                for binary in sorted(os.listdir(lib)):
+                    if binary.lower().endswith((".dll", ".so")):
+                        files.append(stamp(os.path.join(lib, binary)))
+        masks = [os.getenv(key) for key in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")]
+        data = json.dumps([sys.version, sys.base_prefix, files, masks, _display_drivers()], sort_keys=True)
+        return hashlib.sha256(data.encode()).hexdigest()
+    except Exception:
+        # Missing interpreter, modules, metadata or driver access: force a full probe.
+        return None
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--runtime-fingerprint"]:
+    print(f"Runtime fingerprint: {_runtime_fingerprint() or ''}", file=_REAL_STDOUT, flush=True)
+    _safe_process_exit()
+
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] in ("--check-runtime", "--inspect-torch"):
+    _probe_fingerprint = _runtime_fingerprint()
+
 if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--inspect-torch":
     import importlib.util as _ilu
 
@@ -111,24 +193,10 @@ if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--inspect-t
             raise RuntimeError(f"Inference self-test returned an unexpected result: {result}")
         detected_backend = "rocm" if rocm_build else "cuda"
         name = torch.cuda.get_device_name(0)
-        required_modules = (
-            ("torchaudio", "torchaudio"),
-            ("numpy", "numpy"),
-            ("scipy", "scipy"),
-            ("sounddevice", "sounddevice"),
-            ("soundfile", "soundfile"),
-            ("soxr", "soxr"),
-            ("webrtcvad", "webrtcvad-wheels"),
-            ("faiss", "faiss-cpu"),
-            ("einops", "einops"),
-            ("requests", "requests"),
-            ("torchfcpe", "torchfcpe"),
-            ("local_attention", "local-attention"),
-            ("hyper_connections", "hyper-connections"),
-        )
+
         missing = [
             pkg_name
-            for mod_name, pkg_name in required_modules
+            for mod_name, pkg_name in _REQUIRED_MODULES
             if _ilu.find_spec(mod_name) is None
         ]
         ready = False
@@ -154,6 +222,7 @@ if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--inspect-t
             "site_packages": site_packages,
             "missing": missing,
             "ready": ready,
+            "fingerprint": _probe_fingerprint,
         }
         print(
             f"Torch inspect: {json.dumps(payload, ensure_ascii=False)}",
@@ -250,7 +319,7 @@ def _find_device_by_name(sd, name: str | None, kind: str, endpoint_id: str | Non
         ]
     candidates.sort(key=lambda pair: api_rank(pair[1]))
 
-    if kind == "input" and endpoint_id:
+    if endpoint_id:
         # PortAudio indices can change on every reinitialization. Never map a
         # missing endpoint to a similarly named mic (even an exact duplicate).
         return next((idx for idx, d in candidates if api_rank(d) == 0
@@ -527,19 +596,26 @@ class VoiceWorker:
         self._in_residual = np.empty(0, dtype=np.float32)
         self.last_metrics = 0.0
         self._inactive_since = {}
+        self.model_ready = False
+        self.monitor_stalled = False
+        self.last_finished = None
+        self._completion_lock = threading.Lock()
         self.vram_mb = 0.0
         self.thread = threading.Thread(target=self.run, daemon=True, name="easy-rvc-voice")
 
-    def submit(self, data, overflow):
+    def submit(self, data, overflow, inputs=None):
+        if inputs is None:
+            inputs = self.inputs
         self.sequence += 1
         item = (self.sequence, data.copy(), overflow)
         try:
-            self.inputs.put_nowait(item)
+            inputs.put_nowait(item)
         except queue.Full:
-            # Keep the most recent pending blocks under sustained overload.
+            # A retired endpoint may still finish copying one last block.
             with suppress(queue.Empty):
-                self.inputs.get_nowait()
-            self.inputs.put_nowait(item)
+                inputs.get_nowait()
+            with suppress(queue.Full):
+                inputs.put_nowait(item)
 
     def stop(self):
         self.stopped.set()
@@ -628,6 +704,7 @@ class VoiceWorker:
             if self.stopped.is_set():
                 return
             self.vram_mb = _read_model_vram_mb()
+            self.model_ready = True
             self.engine.worker_event(self, {
                 "type": "state", "running": True, "rvc_ready": True,
                 "model_vram_mb": self.vram_mb, "message": "变声模型已就绪",
@@ -667,13 +744,37 @@ class VoiceWorker:
         voice_was_enabled = False
         output_active = False
         mon_active = False
+        binding = self.inputs
         while not self.stopped.is_set():
+            if engine._lost_kind:
+                self.stopped.wait(0.05)
+                continue
+            # The IPC thread only publishes new queues/buffers. Rebuild state
+            # here, on the inference owner, after any old block has drained.
+            if binding is not self.inputs or self.output is not engine._out_buf:
+                with engine._state_lock:
+                    binding = self.inputs
+                    self.output, self.gate = engine._out_buf, engine._gate
+                    self.input_rate, self.output_rate = engine._input_sr, engine._output_sr
+                self._in_resampler = _StreamResampler(self.input_rate, TARGET_SR, engine._resample)
+                self._out_resampler = _StreamResampler(TARGET_SR, self.output_rate, engine._resample)
+                self._in_residual = np.empty(0, dtype=np.float32)
+                last_sequence, rms_db, gated, perf_ms = None, -90.0, True, 0.0
+                converter_active = output_active = False
+                if vc is not None:
+                    vc.reset()
+            if self.monitor is not engine._mon_buf:
+                self.monitor, self.monitor_rate = engine._mon_buf, engine._mon_sr
+                self._mon_resampler = _StreamResampler(TARGET_SR, self.monitor_rate, engine._resample)
+                mon_active = False
             rate = engine.effective_index_rate
             if vc is not None and rate != last_rate:
                 vc.prepare_index(rate)
                 last_rate = rate
             try:
-                sequence, data, overflow = self.inputs.get(timeout=0.05)
+                sequence, data, overflow = binding.get(timeout=0.05)
+                if binding is not self.inputs or engine._lost_kind:
+                    continue
             except queue.Empty:
                 self.emit_metrics(rms_db, gated, perf_ms)
                 continue
@@ -814,7 +915,8 @@ class VoiceWorker:
                     if mon_active:
                         self._mon_resampler.reset()
                         mon_active = False
-            self.emit_metrics(rms_db, gated, perf_ms)
+            if binding is self.inputs:
+                self.emit_metrics(rms_db, gated, perf_ms)
 
     @staticmethod
     def _is_stream_active(stream) -> bool:
@@ -832,7 +934,7 @@ class VoiceWorker:
         for kind, stream in (("input", engine._in_stream), ("output", engine._out_stream),
                              ("monitor", engine._mon_stream)):
             last = engine._last_callback.get(kind)
-            if last is None:
+            if last is None or (kind == "monitor" and "output" in engine._last_callback):
                 continue
             if not self._is_stream_active(stream):
                 if now - self._inactive_since.setdefault(kind, now) >= 0.35:
@@ -849,12 +951,49 @@ class VoiceWorker:
         # the native stream underneath an active-property read.
         while not self.stopped.wait(0.1):
             with self.engine._state_lock:
-                if self.engine._voice_worker is not self or not self.engine.running:
+                if self.engine._voice_worker is not self:
                     return
-                lost = self._lost_device(time.monotonic())
+                if not self.engine.running:
+                    continue
+                now = time.monotonic()
+                lost = self._lost_device(now)
+                request = self.engine._request_id
+                if "output" in self.engine._last_callback and "monitor" in self.engine._last_callback:
+                    stalled = self._monitor_dead(now)
+                    if self.monitor_stalled != stalled:
+                        self.monitor_stalled = stalled
+                        self.engine.stream_event({"type": "monitor_status", "stalled": stalled})
             if lost:
-                self.engine.device_lost(self, lost)
-                return
+                self.engine.device_lost(self, lost, request)
+            elif now - self.last_metrics > 0.2:
+                # Loading and graph recapture must not block soundboard completion.
+                self._playback_state(now)
+
+    def _monitor_dead(self, now):
+        last = self.engine._last_callback.get("monitor")
+        return (not self._is_stream_active(self.engine._mon_stream)
+                or (last is not None and now - last > 1.5))
+
+    def _playback_state(self, now):
+        # Only the metrics loop and watchdog contend here, never an audio callback.
+        engine = self.engine
+        with self._completion_lock:
+            playback_id, path = engine.soundpad.playback_state()
+            if path is not None:
+                with engine._state_lock:
+                    if self.stopped.is_set() or engine._voice_worker is not self:
+                        return None, None
+                    monitor_dead = self._monitor_dead(now)
+                    output_dead = engine._out_stream is not None and not self._is_stream_active(engine._out_stream)
+                if monitor_dead:
+                    engine.soundpad.finish_track(monitor=True, playback_id=playback_id)
+                if output_dead:
+                    engine.soundpad.finish_track(monitor=False, playback_id=playback_id)
+                playback_id, path = engine.soundpad.playback_state()
+            if playback_id is not None and path is None and playback_id != self.last_finished:
+                self.last_finished = playback_id
+                engine.worker_event(self, {"type": "sfx_finished", "sfx_playback_id": playback_id})
+            return playback_id, path
 
     def emit_metrics(self, rms_db, gated, perf_ms):
         now = time.monotonic()
@@ -864,18 +1003,7 @@ class VoiceWorker:
         engine = self.engine
         if self.stopped.is_set():
             return
-        playback_id, path = engine.soundpad.playback_state()
-        if path is not None:
-            with engine._state_lock:
-                if self.stopped.is_set() or engine._voice_worker is not self:
-                    return
-                monitor_dead = not self._is_stream_active(engine._mon_stream)
-                output_dead = engine._out_stream is not None and not self._is_stream_active(engine._out_stream)
-            if monitor_dead:
-                engine.soundpad.finish_track(monitor=True, playback_id=playback_id)
-            if output_dead:
-                engine.soundpad.finish_track(monitor=False, playback_id=playback_id)
-            playback_id, path = engine.soundpad.playback_state()
+        playback_id, path = self._playback_state(now)
         engine.worker_event(self, {
             "type": "metrics", "rms_db": round(rms_db, 1), "gated": gated,
             "latency_ms": round(perf_ms, 1), "model_vram_mb": self.vram_mb,
@@ -889,6 +1017,8 @@ class RealtimeAudioEngine:
         self._state_lock = threading.Lock()
         self._request_id = None
         self._last_callback = {}
+        self._stream_tokens = {}
+        self._lost_kind = None
         self._cleanup_ticket = None
         self.running = False
         self.voice_enabled = True
@@ -928,16 +1058,20 @@ class RealtimeAudioEngine:
     def stream_event(self, event):
         emit({**event, "request_id": self._request_id})
 
-    def device_lost(self, worker, kind):
+    def device_lost(self, worker, kind, request=None):
         # The controller owns teardown/restart. Never join the worker on itself.
         with self._state_lock:
-            if not self.running or self._voice_worker is not worker:
+            if (not self.running or self._voice_worker is not worker
+                    or (request is not None and request != self._request_id)):
                 return
             self.running = False
-            worker.stopped.set()
+            self._lost_kind = kind
+            if not worker.model_ready:
+                worker.stopped.set()
             self._out_buf.clear()
             self._mon_buf.clear()
-            self.stream_event({"type": "device_lost", "device": kind, "running": False})
+            self.stream_event({"type": "device_lost", "device": kind, "running": False,
+                               "retained": worker.model_ready})
 
     def _resample(self, data: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
         if src_sr == dst_sr or data.size == 0:
@@ -1023,15 +1157,8 @@ class RealtimeAudioEngine:
         self._output_channels = min(2, int(out_info["max_output_channels"])) if out_info else 2
         self._mon_sr = int(mon_info.get("default_samplerate") or TARGET_SR) if mon_info is not None else TARGET_SR
 
-        # Leave 20 ms of playout headroom for variation in block completion.
-        self._out_buf = AudioRingBuffer(
-            max_samples=int(self._output_sr * block_sec * 2.5),
-            preroll_samples=self._output_sr // 50,
-        )
-        self._mon_buf = AudioRingBuffer(
-            max_samples=int(self._mon_sr * block_sec * 2.5),
-            preroll_samples=self._mon_sr // 50,
-        )
+        self._out_buf = self._new_audio_buffer(self._output_sr)
+        self._mon_buf = self._new_audio_buffer(self._mon_sr)
 
         model_options = None
         import_error = None
@@ -1063,38 +1190,13 @@ class RealtimeAudioEngine:
             if self._input_sr == TARGET_SR
             else max(256, round(self._input_sr * 0.02))
         )
-        # Ignore callbacks left in flight by a previous PortAudio stream.
-        session = self._last_callback = {}
-
-        def guarded(callback, output=False):
-            def on_audio(data, frames, timing, status):
-                if self._last_callback is session:
-                    callback(data, frames, timing, status)
-                elif output:
-                    data.fill(0)
-            return on_audio
-
+        self._stream_tokens = {kind: object() for kind in self._STREAM_FIELDS}
         if in_info is not None:
-            in_block = self._input_block
-            self._in_stream = sd.InputStream(
-                device=input_idx,
-                channels=min(2, int(in_info["max_input_channels"])),
-                samplerate=self._input_sr,
-                blocksize=in_block,
-                dtype="float32",
-                latency="low",
-                callback=guarded(self._on_input),
-            )
+            self._in_stream = self._open_audio(sd, "input", input_idx, in_info,
+                                               self._stream_tokens["input"], self._input_block)
         if out_info is not None:
-            self._out_stream = sd.OutputStream(
-                device=output_idx,
-                channels=self._output_channels,
-                samplerate=self._output_sr,
-                blocksize=0,
-                dtype="float32",
-                latency="low",
-                callback=guarded(self._on_output, output=True),
-            )
+            self._out_stream = self._open_audio(sd, "output", output_idx, out_info,
+                                                self._stream_tokens["output"])
         if self._out_stream is not None:
             self._out_stream.start()
         if self._in_stream is not None:
@@ -1102,15 +1204,8 @@ class RealtimeAudioEngine:
 
         if mon_info is not None:
             try:
-                self._mon_stream = sd.OutputStream(
-                    device=monitor_idx,
-                    channels=min(2, int(mon_info["max_output_channels"])),
-                    samplerate=self._mon_sr,
-                    blocksize=0,
-                    dtype="float32",
-                    latency="low",
-                    callback=guarded(self._on_monitor, output=True),
-                )
+                self._mon_stream = self._open_audio(sd, "monitor", monitor_idx, mon_info,
+                                                    self._stream_tokens["monitor"])
                 self._mon_stream.start()
             except Exception as error:
                 if self._mon_stream is not None:
@@ -1127,7 +1222,10 @@ class RealtimeAudioEngine:
         now = time.monotonic()
         if self._in_stream is not None:
             self._last_callback["input"] = now
-        self._last_callback["output" if self._out_stream is not None else "monitor"] = now
+        if self._out_stream is not None:
+            self._last_callback["output"] = now
+        if self._mon_stream is not None:
+            self._last_callback["monitor"] = now
         worker = VoiceWorker(self, model_options, import_error)
         with self._state_lock:
             self._voice_worker = worker
@@ -1144,8 +1242,149 @@ class RealtimeAudioEngine:
                 "message": "正在加载变声模型..." if model_options else "音频引擎已启动",
             }
         )
+        if self._out_stream is not None and monitor_idx is not None and self._mon_stream is None:
+            worker.monitor_stalled = True
+            self.stream_event({"type": "monitor_status", "stalled": True})
         threading.Thread(target=worker.watch_streams, daemon=True, name="easy-rvc-watch").start()
         worker.thread.start()
+
+    _STREAM_FIELDS = {"input": "_in_stream", "output": "_out_stream", "monitor": "_mon_stream"}
+
+    def _open_audio(self, sd, kind, index, info, token, blocksize=0):
+        # Replacement streams start muted. The token becomes current only after
+        # opening succeeds. Retired callbacks cannot write into the new queue.
+        capture = kind == "input"
+        frame_key = "max_input_channels" if capture else "max_output_channels"
+        rate = int(info.get("default_samplerate") or TARGET_SR)
+
+        def callback(data, frames, timing, status):
+            worker = self._voice_worker
+            inputs = worker.inputs if capture and worker is not None else None
+            if self._stream_tokens.get(kind) is not token:
+                if not capture:
+                    data.fill(0)
+                return
+            if capture:
+                self._last_callback["input"] = time.monotonic()
+                if self.running and worker is not None:
+                    worker.submit(data, getattr(status, "input_overflow", False), inputs)
+            elif kind == "output":
+                self._on_output(data, frames, timing, status)
+            else:
+                self._on_monitor(data, frames, timing, status)
+
+        constructor = sd.InputStream if capture else sd.OutputStream
+        return constructor(device=index, channels=min(2, int(info[frame_key])),
+                           samplerate=rate, blocksize=blocksize, dtype="float32",
+                           latency="low", callback=callback)
+
+    @staticmethod
+    def _retire_stream(stream):
+        if stream is not None:
+            with suppress(Exception):
+                stream.stop()
+            with suppress(Exception):
+                stream.close()
+
+    def _new_audio_buffer(self, rate):
+        return AudioRingBuffer(
+            max_samples=int(rate * self._block_frame * 2.5 / TARGET_SR),
+            preroll_samples=rate // 50,
+        )
+
+    def rebind_audio(self, cfg):
+        """Transactionally reopen one endpoint; never reload a live model."""
+        import sounddevice as sd
+
+        kind = cfg.get("device")
+        request = cfg.get("request_id")
+        prior = cfg.get("previous_request_id")
+        if prior != self._request_id or not isinstance(request, int) or request <= (prior or 0):
+            return
+        worker = self._voice_worker
+        token = object()
+        fresh = None
+        refresh = False
+        try:
+            if (kind not in self._STREAM_FIELDS or worker is None or worker.stopped.is_set()
+                    or (self.model_path and not worker.model_ready)):
+                raise RuntimeError("Audio session is no longer available")
+            name, endpoint = cfg.get("name"), cfg.get("endpoint_id")
+            detach = kind == "monitor" and not name and not endpoint and self._out_stream is not None
+            if not detach:
+                if not name and not endpoint:
+                    raise RuntimeError("Missing audio endpoint")
+                index = _find_device_by_name(sd, name, kind, endpoint)
+                if index is None:
+                    # Reinitializing PortAudio to discover a hot-plugged endpoint
+                    # would invalidate every stream. Let the UI decide on restart.
+                    refresh = True
+                    raise RuntimeError("Audio endpoint is not in the PortAudio snapshot")
+                info = sd.query_devices(index)
+                name = info["name"]
+                rate = int(info.get("default_samplerate") or TARGET_SR)
+                block = self._block_frame if rate == TARGET_SR else max(256, round(rate * 0.02))
+                fresh = self._open_audio(sd, kind, index, info, token, block if kind == "input" else 0)
+                fresh.start()
+            else:
+                rate, name = TARGET_SR, None
+
+            primary = kind != "monitor" or self._out_stream is None
+            if primary:
+                gate = NoiseGateVAD(sample_rate=16000, threshold_db=self.threshold_db,
+                                    vad_enabled=self.vad_enabled)
+                out_buf = self._new_audio_buffer(rate if kind == "output" else self._output_sr)
+                sr = rate if kind == "input" else self._input_sr
+                size = block if kind == "input" else self._input_block
+                inputs = queue.Queue(maxsize=max(2, math.ceil(self._block_frame / TARGET_SR * sr / size) * 2))
+            mon_buf = self._new_audio_buffer(rate if kind == "monitor" else self._mon_sr)
+            with self._state_lock:
+                if worker is not self._voice_worker or prior != self._request_id or worker.stopped.is_set():
+                    raise RuntimeError("Audio session changed while opening device")
+                if self._lost_kind and kind != self._lost_kind:
+                    raise RuntimeError("Primary audio endpoint was lost")
+                attr = self._STREAM_FIELDS[kind]
+                old = getattr(self, attr)
+                old_output_format = self._output_sr, self._output_channels
+                self._stream_tokens.pop(kind, None)
+                setattr(self, attr, fresh)
+                if kind == "input":
+                    self._input_sr, self._input_block = rate, block
+                elif kind == "output":
+                    self._output_sr, self._output_channels = rate, min(2, int(info["max_output_channels"]))
+                else:
+                    self._mon_sr = rate
+                    worker.monitor_stalled = False
+                self._mon_buf = mon_buf
+                if primary:
+                    self._out_buf, self._gate = out_buf, gate
+                    worker.inputs = inputs
+                self._request_id, self._lost_kind = request, None
+                worker._inactive_since.pop(kind, None)
+                if fresh is not None:
+                    self._last_callback[kind] = time.monotonic()
+                    self._stream_tokens[kind] = token
+                else:
+                    self._last_callback.pop(kind, None)
+                self.running = True
+                self.stream_event({"type": "audio_rebound", "device": kind, "name": name})
+        except Exception as error:
+            self._retire_stream(fresh)
+            with self._state_lock:
+                if prior == self._request_id:
+                    self._request_id = request
+                    self.stream_event({"type": "audio_rebind_failed", "running": self.running,
+                                       "device": self._lost_kind or kind, "refresh": refresh,
+                                       "message": str(error)})
+            return
+        self._retire_stream(old)
+        if kind == "monitor":
+            playback_id, _ = self.soundpad.playback_state()
+            self.soundpad.finish_track(monitor=True, playback_id=playback_id)
+        elif kind == "output" and old_output_format != (self._output_sr, self._output_channels):
+            # An app loopback or decoded sound is bound to its original format.
+            playback_id, _ = self.soundpad.playback_state()
+            self.soundpad.finish_track(monitor=False, playback_id=playback_id)
 
     def _on_input(self, indata, frames, time_info, status):
         self._last_callback["input"] = time.monotonic()
@@ -1256,6 +1495,8 @@ class RealtimeAudioEngine:
             self.running = False
             worker, self._voice_worker = self._voice_worker, None
             self._last_callback = {}
+            self._stream_tokens = {}
+            self._lost_kind = None
             if worker is not None:
                 worker.stopped.set()
         for stream_attr in ("_in_stream", "_out_stream", "_mon_stream"):
@@ -1352,6 +1593,7 @@ def check_runtime(backend: str) -> None:
     sd.query_hostapis()
     _ensure_ml_imports()
     torch, _, name = _verify_gpu_torch(backend)
+    print(f"Runtime fingerprint: {_probe_fingerprint or ''}", file=_REAL_STDOUT, flush=True)
     print(f"Runtime verified: PyTorch {torch.__version__} · {name}", file=_REAL_STDOUT, flush=True)
 
 
@@ -1375,6 +1617,8 @@ def main() -> None:
                 except Exception as err:
                     engine.stop()
                     engine.stream_event({"type": "error", "message": str(err)})
+            elif cmd == "rebind_audio":
+                engine.rebind_audio(msg)
             elif cmd == "update":
                 engine.update(msg)
             elif cmd == "stop":

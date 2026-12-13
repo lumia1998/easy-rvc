@@ -369,6 +369,9 @@ pub(crate) fn ja_lookup(en: &'static str) -> &'static str {
             "過去に Python / PyTorch を入れたことがない場合は、右上の「検索をスキップ」から手動インストールへ進めます。"
         }
         "Skip Search" => "検索をスキップ",
+        "Reusable Python found" => "再利用できる Python が見つかりました",
+        "Missing packages will be installed in a separate environment." => "不足しているパッケージは、元の環境を変更せずに別の環境にインストールします。",
+        "Reuse now" => "今すぐ再利用",
         "Cancel Installation" => "インストール中止",
         "Local search skipped. Click below to install dependencies, or click Rescan to search again." => {
             "ローカル検索をスキップしました。下のボタンから依存をインストールするか、「再スキャン」で再度検索できます。"

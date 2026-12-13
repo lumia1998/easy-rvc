@@ -62,6 +62,187 @@ class RealtimeAudioTests(unittest.TestCase):
             InputStream=open_stream, OutputStream=open_stream,
         )
 
+    def test_fast_probe_invalidates_changed_driver_missing_module_and_torch_binary(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lib").mkdir()
+            source = root / "__init__.py"
+            source.write_text("")
+            (root / "version.py").write_text("version = 1")
+            binary = root / "lib" / "torch_cuda.dll"
+            binary.write_bytes(b"1")
+            spec = types.SimpleNamespace(origin=str(source))
+            with patch("importlib.util.find_spec", return_value=spec) as find, \
+                    patch.object(server, "_display_drivers", return_value=["driver1"]) as driver:
+                first = server._runtime_fingerprint()
+                self.assertIsNotNone(first)
+                self.assertEqual(first, server._runtime_fingerprint())
+                driver.return_value = ["driver2"]
+                self.assertNotEqual(first, server._runtime_fingerprint())
+                driver.return_value = ["driver1"]
+                binary.write_bytes(b"changed")
+                self.assertNotEqual(first, server._runtime_fingerprint())
+                find.return_value = None
+                self.assertIsNone(server._runtime_fingerprint())
+                find.return_value = spec
+                driver.side_effect = OSError("registry unavailable")
+                self.assertIsNone(server._runtime_fingerprint())
+
+    def test_hot_swap_is_atomic_and_old_callbacks_cannot_submit(self):
+        sd = self.fake_sd()
+        sd.query_devices().append(dict(sd.query_devices(0), name="PICO", default_samplerate=44100))
+        engine = server.RealtimeAudioEngine()
+        events = []
+        with (patch.dict(sys.modules, {"sounddevice": sd}), patch.object(server, "emit", side_effect=events.append)):
+            try:
+                engine.start({"request_id": 1})
+                worker, old, out, gate = engine._voice_worker, engine._in_stream, engine._out_stream, engine._gate
+                rebind = lambda req, kind, name: engine.rebind_audio({
+                    "previous_request_id": req - 1, "request_id": req, "device": kind, "name": name,
+                })
+                rebind(2, "input", "PICO")
+                self.assertEqual(engine._input_sr, 44100)
+                self.assertTrue(old.closed)
+                self.assertIsNot(gate, engine._gate)
+                self.assertIs(out, engine._out_stream)
+                self.assertIs(worker, engine._voice_worker)
+                old.callback(np.ones((80, 1), dtype=np.float32), 80, None, None)
+                self.assertEqual(worker.sequence, 0)
+                current = engine._in_stream
+                with patch.object(sd, "InputStream", side_effect=OSError("busy")):
+                    rebind(3, "input", "USB Mic")
+                self.assertTrue(engine.running and current.active)
+                self.assertIs(engine._in_stream, current)
+                self.assertTrue(any(e["type"] == "audio_rebind_failed" and e["request_id"] == 3
+                                    and not e["refresh"] for e in events))
+                rebind(4, "input", "missing")
+                self.assertIs(engine._in_stream, current)
+                self.assertTrue(any(e["type"] == "audio_rebind_failed" and e["refresh"] for e in events))
+                rebind(2, "input", "USB Mic")
+                self.assertEqual(engine._request_id, 4)
+                engine.device_lost(worker, "input", 1)
+                self.assertTrue(engine.running)
+                before = engine._out_buf
+                rebind(5, "monitor", None)
+                self.assertIsNone(engine._mon_stream)
+                rebind(6, "monitor", "Speakers")
+                self.assertIsNotNone(engine._mon_stream)
+                self.assertIs(engine._out_stream, out)
+                self.assertIs(before, engine._out_buf)
+                self.assertIs(engine._in_stream, current)
+                self.assertEqual([e["request_id"] for e in events if e["type"] == "audio_rebound"], [2, 5, 6])
+                worker.model_ready = True
+                for request in (7, 8, 9):
+                    engine.device_lost(worker, "input", request - 1)
+                    self.assertFalse(worker.stopped.is_set())
+                    rebind(request, "input", "USB Mic")
+                    self.assertTrue(engine.running)
+                    self.assertIs(engine._voice_worker, worker)
+            finally:
+                engine.stop(10)
+
+    def test_active_monitor_without_callbacks_finishes_100ms_clip_and_rapid_replacements(self):
+        engine = server.RealtimeAudioEngine()
+        engine._request_id, engine.running = 72, True
+        engine._out_stream = _ActiveStream()
+        engine._mon_stream = _ActiveStream()
+        worker = engine._voice_worker = server.VoiceWorker(engine, None)
+        events = []
+        with TemporaryDirectory() as temp, patch.object(server, "emit", side_effect=events.append):
+            path = Path(temp) / "100ms.wav"
+            sf.write(path, np.full(4800, .25, dtype=np.float32), 48000)
+            block = np.zeros((480, 2), dtype=np.float32)
+            for playback in range(1, 302, 2):
+                engine.play_sfx(path, playback_id=playback, monitor=True)
+                engine.play_sfx(path, playback_id=playback + 1, monitor=True)
+                engine.soundpad.finish_track(monitor=True, playback_id=playback)
+                for _ in range(11):
+                    engine._on_output(block, len(block), None, None)
+                self.assertIsNotNone(engine.soundpad.current_path)
+                engine._last_callback["monitor"] = server.time.monotonic() - 2.5
+                worker.last_metrics = 0
+                worker.emit_metrics(-30, False, 0)
+                self.assertIsNone(engine.soundpad.current_path)
+                self.assertIsNone(worker._lost_device(server.time.monotonic()))
+                worker.last_metrics = 0
+                worker.emit_metrics(-30, False, 0)
+        self.assertTrue(engine.running and engine._out_stream.active)
+        finished = [(e["request_id"], e["sfx_playback_id"]) for e in events if e["type"] == "sfx_finished"]
+        self.assertEqual(finished, [(72, i) for i in range(2, 303, 2)])
+
+    def test_watchdog_completes_while_inference_is_blocked_and_monitor_recovers(self):
+        engine = server.RealtimeAudioEngine()
+        engine._request_id, engine.running = 91, True
+        engine._out_stream, engine._mon_stream = _ActiveStream(), _ActiveStream()
+        worker = engine._voice_worker = server.VoiceWorker(engine, None)
+        events = []
+        done = threading.Event()
+
+        def collect(event):
+            events.append(event)
+            if event["type"] == "sfx_finished":
+                done.set()
+
+        with TemporaryDirectory() as tmp, patch.object(server, "emit", side_effect=collect):
+            path = Path(tmp) / "short.wav"
+            sf.write(path, np.full(4800, .2, dtype=np.float32), 48000)
+            block = np.zeros((4800, 2), dtype=np.float32)
+            engine.play_sfx(path, playback_id=1, monitor=True)
+            engine._last_callback["monitor"] = server.time.monotonic() - 2.5
+            engine._on_output(block, len(block), None, None)
+            engine._on_output(block, len(block), None, None)
+            watch = threading.Thread(target=worker.watch_streams)
+            watch.start()
+            try:
+                # Deliberately never start the metrics / inference loop.
+                self.assertTrue(done.wait(1.0))
+                self.assertTrue(worker.monitor_stalled)
+                self.assertTrue(engine.running)
+            finally:
+                worker.stopped.set()
+                watch.join(2)
+            self.assertFalse(watch.is_alive())
+            self.assertEqual([e["sfx_playback_id"] for e in events if e["type"] == "sfx_finished"], [1])
+
+    def test_five_minutes_of_repeated_clips_with_monitor_gaps(self):
+        engine = server.RealtimeAudioEngine()
+        engine._request_id, engine.running = 92, True
+        engine._out_stream, engine._mon_stream = _ActiveStream(), _ActiveStream()
+        worker = engine._voice_worker = server.VoiceWorker(engine, None)
+        events = []
+        with TemporaryDirectory() as tmp, patch.object(server, "emit", side_effect=events.append):
+            path = Path(tmp) / "short.wav"
+            sf.write(path, np.full(4800, .2, dtype=np.float32), 48000)
+            block = np.zeros((4800, 2), dtype=np.float32)
+            for playback in range(1, 3001):
+                engine.play_sfx(path, playback_id=playback, monitor=True)
+                engine._on_output(block, len(block), None, None)
+                self.assertTrue(np.any(block))
+                engine._on_output(block, len(block), None, None)
+                engine._last_callback["monitor"] = server.time.monotonic() - 2.5
+                if playback % 7:
+                    engine._on_monitor(block, len(block), None, None)
+                    engine._on_monitor(block, len(block), None, None)
+                self.assertEqual(worker._playback_state(server.time.monotonic()), (playback, None))
+        self.assertEqual([e["sfx_playback_id"] for e in events if e["type"] == "sfx_finished"], list(range(1, 3001)))
+        self.assertTrue(engine.running)
+
+    def test_rebind_ipc_command_does_not_emit_stop_or_model_reload(self):
+        events = []
+        commands = [
+            {"cmd": "start", "request_id": 1},
+            {"cmd": "rebind_audio", "previous_request_id": 1, "request_id": 2,
+             "device": "input", "name": "USB Mic"},
+            {"cmd": "stop", "request_id": 3}, {"cmd": "quit"},
+        ]
+        with (patch.dict(sys.modules, {"sounddevice": self.fake_sd()}),
+              patch.object(server, "emit", side_effect=events.append),
+              patch.object(server.sys, "stdin", io.StringIO("\n".join(map(json.dumps, commands))))):
+            server.main()
+        self.assertEqual([e["request_id"] for e in events if e["type"] == "audio_rebound"], [2])
+        self.assertEqual([e["request_id"] for e in events if e.get("stopped_ack")], [3])
+        self.assertEqual(sum(e["type"] == "state" and e["running"] for e in events), 1)
+
     def test_input_id_beats_label_and_missing_or_ambiguous_mic_fails_closed(self):
         sd = self.fake_sd()
         find = server._find_device_by_name
@@ -1076,9 +1257,10 @@ class RealtimeAudioTests(unittest.TestCase):
                 worker.emit_metrics(-90.0, True, 0.0)
 
         self.assertEqual(engine.soundpad.playback_state(), (19, None))
-        self.assertEqual(len(events), 1)
-        self.assertFalse(events[0]["sfx_playing"])
-        self.assertIsNone(events[0]["sfx_path"])
+        self.assertEqual([e["type"] for e in events], ["sfx_finished", "metrics"])
+        self.assertEqual(events[0]["sfx_playback_id"], 19)
+        self.assertFalse(events[1]["sfx_playing"])
+        self.assertIsNone(events[1]["sfx_path"])
 
     def test_stream_resampler_fallback_sets_discontinuity_flag(self):
         resampler = server._StreamResampler(44_100, 48_000)

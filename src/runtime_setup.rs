@@ -99,6 +99,8 @@ pub struct RuntimeSetupSnapshot {
     pub scan_current_path: String,
     pub scan_skipped: bool,
     pub reuse_details: Option<String>,
+    pub candidates: Vec<ReusableLocalTorch>,
+    requested_candidate: Option<ReusableLocalTorch>,
 }
 
 pub struct RuntimeManager {
@@ -128,15 +130,33 @@ impl RuntimeManager {
     }
 
     pub fn cancel(&self) {
-        self.skip_scan.store(false, Ordering::SeqCst);
-        self.cancel.store(true, Ordering::SeqCst);
+        if let Ok(mut state) = self.state.lock() {
+            state.requested_candidate = None;
+            self.skip_scan.store(false, Ordering::SeqCst);
+            self.cancel.store(true, Ordering::SeqCst);
+        }
     }
 
-    /// Skips an ongoing local/full-disk scan and transitions directly to `NeedsInstall`
-    /// so the user can immediately click the install button.
+    /// Stop enumeration, retaining all validated choices in the snapshot.
     pub fn skip_scan(&self) {
-        self.skip_scan.store(true, Ordering::SeqCst);
-        self.cancel.store(true, Ordering::SeqCst);
+        if let Ok(mut state) = self.state.lock() {
+            if state.phase.is_probing() {
+                state.requested_candidate = None;
+                self.skip_scan.store(true, Ordering::SeqCst);
+                self.cancel.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    pub fn reuse_during_scan(&self, python: &Path) {
+        if let Ok(mut state) = self.state.lock() {
+            if state.phase.is_probing() && !self.cancel.load(Ordering::SeqCst) {
+                if let Some(candidate) = state.candidates.iter().find(|c| c.python == python).cloned() {
+                    state.requested_candidate = Some(candidate);
+                    self.cancel.store(true, Ordering::SeqCst);
+                }
+            }
+        }
     }
 
     /// Discovers existing local CUDA/ROCm PyTorch environments:
@@ -155,14 +175,12 @@ impl RuntimeManager {
     ) {
         self.spawn_setup_worker(root.clone(), SetupPhase::CheckingLocal, move |state, cancel| {
             let _lock = lock_runtime_setup(cancel)?;
-            let probe = if let Some(path) = selected_python {
-                inspect_local_python(&path, &server, backend, state, cancel)?
+            let result = if let Some(path) = selected_python {
+                inspect_local_python(&path, &server, backend, state, cancel)
             } else {
-                probe_local_runtime(backend, &extra_roots, &server, state, cancel)?
+                probe_local_runtime(backend, &extra_roots, &server, state, cancel)
             };
-            if cancel.load(Ordering::SeqCst) {
-                return Err("Installation cancelled".into());
-            }
+            let probe = finish_discovery(result, state, cancel)?;
             match probe {
                 LocalRuntimeProbe::Ready(runtime) => {
                     activate_runtime(&runtime)?;
@@ -172,7 +190,11 @@ impl RuntimeManager {
                     if let Ok(mut snap) = state.lock() {
                         snap.reuse_details = Some(format!("{} · {}", candidate.python.display(), candidate.missing.join(", ")));
                     }
-                    update_status(state, SetupPhase::Preparing);
+                    if !candidate.python.is_file() || !candidate.site_packages.is_dir()
+                        || check_venv_home_valid(&candidate.python).is_err()
+                    {
+                        return Err("Selected Python environment is no longer available.".into());
+                    }
                     run_reuse_pipeline(
                         &candidate,
                         &root,
@@ -360,6 +382,64 @@ pub struct VerifiedRuntime {
     pub python: PathBuf,
     pub backend: Option<RuntimeBackend>,
     pub summary: String,
+    #[serde(default)]
+    validation: Option<RuntimeValidation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RuntimeValidation {
+    python: PathBuf,
+    torch_version: String,
+    backend: RuntimeBackend,
+    dependencies_complete: bool,
+    verified_at: u64,
+    fingerprint: String,
+    gpus: Vec<String>,
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+impl RuntimeValidation {
+    fn new(python: &Path, backend: RuntimeBackend, summary: &str, digest: Option<&str>) -> Option<Self> {
+        let fingerprint = digest.filter(|d| d.len() == 64)?.to_owned();
+        Some(Self {
+            python: python.to_owned(),
+            backend,
+            torch_version: summary.strip_prefix("PyTorch ")?.split_whitespace().next()?.to_owned(),
+            dependencies_complete: true,
+            verified_at: now_secs(),
+            fingerprint,
+            gpus: enumerate_hardware_gpus(),
+        })
+    }
+
+    fn is_current(&self, runtime: &VerifiedRuntime, now: u64, gpus: &[String]) -> bool {
+        self.dependencies_complete && self.fingerprint.len() == 64
+            && self.python == runtime.python && Some(self.backend) == runtime.backend
+            && runtime.summary.split_whitespace().nth(1) == Some(self.torch_version.as_str())
+            && self.gpus == gpus && !gpus.is_empty()
+            && now.checked_sub(self.verified_at).is_some_and(|age| age < 24 * 60 * 60)
+    }
+}
+
+fn cached_runtime_valid(
+    runtime: &VerifiedRuntime,
+    server: &Path,
+    state: &Arc<Mutex<RuntimeSetupSnapshot>>,
+    cancel: &AtomicBool,
+) -> bool {
+    let Some(cache) = &runtime.validation else { return false };
+    if !cache.is_current(runtime, now_secs(), &enumerate_hardware_gpus())
+        || !runtime.python.is_file() || check_venv_home_valid(&runtime.python).is_err()
+    {
+        return false;
+    }
+    let mut command = runtime_probe_command(&runtime.python, server);
+    command.arg("--runtime-fingerprint");
+    run_hidden(&mut command, Duration::from_secs(5), state, cancel)
+        .is_ok_and(|out| out.lines().any(|s| s.strip_prefix("Runtime fingerprint: ") == Some(&cache.fingerprint)))
 }
 
 /// An existing local Python environment (Conda / venv / system) that already provides a working
@@ -529,7 +609,7 @@ pub fn python_has_torch_installed(python_exe: &Path) -> bool {
                     if line.is_empty() || line.starts_with('#') || line.starts_with("import ") {
                         continue;
                     }
-                    let linked = Path::new(line);
+                    let linked = dir.join(line);
                     if linked.join("torch").join("__init__.py").is_file() {
                         return true;
                     }
@@ -567,6 +647,12 @@ fn push_env_root_pythons(out: &mut Vec<PathBuf>, seen: &mut HashSet<String>, roo
         "python.exe",
         "Scripts\\python.exe",
         "env\\python.exe",
+        "python_embeded\\python.exe",
+        "python_embedded\\python.exe",
+        "runtime\\python.exe",
+        "GPT-SoVITS\\runtime\\python.exe",
+        "ComfyUI_windows_portable\\python_embeded\\python.exe",
+        "ComfyUI\\.venv\\Scripts\\python.exe",
         "engine\\env\\python.exe",
         "engine\\.venv\\Scripts\\python.exe",
         ".venv\\Scripts\\python.exe",
@@ -747,6 +833,8 @@ fn discover_local_python_candidates(
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let profile = PathBuf::from(profile);
         push_env_root_pythons(&mut out, &mut seen, &profile);
+        push_env_root_pythons(&mut out, &mut seen, &profile.join("Documents"));
+        push_env_root_pythons(&mut out, &mut seen, &profile.join("Desktop"));
         if let Ok(env_list) = std::fs::read_to_string(profile.join(".conda").join("environments.txt"))
         {
             for line in env_list.lines() {
@@ -915,6 +1003,31 @@ fn disk_python_candidates<'a>(root: &'a Path, cancel: &'a AtomicBool) -> impl It
     disk_python_candidates_with_progress(root, cancel, |_| {})
 }
 
+// Resolve cancellation and a live choice atomically after all scanner threads have exited.
+fn finish_discovery(
+    result: Result<LocalRuntimeProbe, String>,
+    state: &Arc<Mutex<RuntimeSetupSnapshot>>,
+    cancel: &AtomicBool,
+) -> Result<LocalRuntimeProbe, String> {
+    let mut snap = state.lock().map_err(|_| "Runtime scanner lock unavailable")?;
+    let probe = if let Some(candidate) = snap.requested_candidate.take() {
+        cancel.store(false, Ordering::SeqCst);
+        LocalRuntimeProbe::ReusableTorch(candidate)
+    } else if cancel.load(Ordering::SeqCst) {
+        return Err("Installation cancelled".into());
+    } else {
+        result?
+    };
+    // No more choices are shown after a successful selection; don't clone
+    // the full scan result list on each idle tray poll.
+    snap.candidates.clear();
+    snap.phase = match &probe {
+        LocalRuntimeProbe::ReusableTorch(_) => SetupPhase::Preparing,
+        _ => SetupPhase::Verifying,
+    };
+    Ok(probe)
+}
+
 fn best_runtime(
     probes: impl IntoIterator<Item = LocalRuntimeProbe>,
     cancel: &AtomicBool,
@@ -951,12 +1064,10 @@ fn probe_local_runtime(
         return Err("Audio engine files are missing".into());
     }
     let active = active_runtime();
-    if let Some(mut runtime) = active.clone() {
-        if runtime.python.is_file() && check_venv_home_valid(&runtime.python).is_ok() {
-            if let Ok(summary) = verify_runtime(&runtime.python, server, runtime.backend, state, cancel) {
-                runtime.summary = summary;
-                return Ok(LocalRuntimeProbe::Ready(runtime));
-            }
+    if let Some(runtime) = &active {
+        if cached_runtime_valid(runtime, server, state, cancel) {
+            // Retain the original full verification timestamp (no sliding expiry).
+            return Ok(LocalRuntimeProbe::Ready(runtime.clone()));
         }
     }
 
@@ -969,17 +1080,28 @@ fn probe_local_runtime(
         {
             return None;
         }
-        inspect_local_python(&python, server, backend, state, cancel).ok()
+        let probe = inspect_local_python(&python, server, backend, state, cancel).ok()?;
+        if let LocalRuntimeProbe::ReusableTorch(candidate) = &probe {
+            if let Ok(mut snap) = state.lock() {
+                snap.candidates.push(candidate.clone());
+            }
+        }
+        Some(probe)
     };
 
-    // Stage 1: Common local directories (including uv, Conda, app/managed runtimes, system Pythons).
-    let candidates = active
-        .into_iter()
-        .map(|runtime| runtime.python)
-        .chain(discover_local_python_candidates(extra_roots, state, cancel));
-    // Don't install dependencies into a partial environment when a complete
-    // runtime is available on a different drive. Fast-return only a ready one.
-    let common = best_runtime(candidates.filter_map(&mut inspect), cancel)?;
+    // Try a stale/legacy activation once, before enumerating other environments.
+    let previous = active.as_ref().and_then(|old| inspect(old.python.clone()));
+    if let Some(LocalRuntimeProbe::Ready(mut runtime)) = previous {
+        if let Some(old) = active {
+            runtime.root = old.root;
+        }
+        return Ok(LocalRuntimeProbe::Ready(runtime));
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Installation cancelled".into());
+    }
+    let candidates = discover_local_python_candidates(extra_roots, state, cancel);
+    let common = best_runtime(previous.into_iter().chain(candidates.into_iter().filter_map(&mut inspect)), cancel)?;
     if matches!(common, LocalRuntimeProbe::Ready(_)) {
         return Ok(common);
     }
@@ -1009,7 +1131,7 @@ fn probe_local_runtime(
         }
 
         let found_probe = std::thread::scope(|scope| {
-            let (tx, rx) = mpsc::channel::<PathBuf>();
+            let (tx, rx) = mpsc::sync_channel::<PathBuf>(16);
             let stop_ref = &stop_scan;
             let dirs_ref = &dirs_visited;
             let done_ref = &drives_completed;
@@ -1024,7 +1146,11 @@ fn probe_local_runtime(
                             return;
                         }
                         let count = dirs_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                        if count % 128 == 0 || last_tick.elapsed() >= Duration::from_millis(160) {
+                        // Bound metadata I/O bursts and avoid locking the UI snapshot on every directory.
+                        if count % 128 == 0 {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        if last_tick.elapsed() >= Duration::from_millis(160) {
                             last_tick = Instant::now();
                             if let Ok(mut snap) = state.lock() {
                                 snap.scan_drive_index =
@@ -1040,7 +1166,9 @@ fn probe_local_runtime(
                         }
                         // Pre-filter on worker threads before sending to main inspector.
                         if !is_windows_store_stub(&python) && python_has_torch_installed(&python) {
-                            let _ = tx.send(python);
+                            if tx.send(python).is_err() {
+                                break;
+                            }
                         }
                     }
                     let finished = done_ref.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1085,6 +1213,20 @@ struct TorchInspectPayload {
     missing: Vec<String>,
     #[serde(default)]
     ready: bool,
+    #[serde(default)]
+    fingerprint: Option<String>,
+}
+
+fn runtime_probe_command(python: &Path, server: &Path) -> Command {
+    let mut command = Command::new(python);
+    if let Some(engine) = server.parent() {
+        command.current_dir(engine);
+    }
+    command.env("PYTHONUTF8", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("EASY_RVC_CACHE_DIR", crate::config::assets_cache_dir())
+        .arg(server);
+    command
 }
 
 /// Inspects a specific local `python.exe` to determine whether it is already completely ready
@@ -1097,10 +1239,9 @@ fn inspect_local_python(
     state: &Arc<Mutex<RuntimeSetupSnapshot>>,
     cancel: &AtomicBool,
 ) -> Result<LocalRuntimeProbe, String> {
-    let engine = server
-        .parent()
-        .filter(|_| server.is_file())
-        .ok_or("Audio engine files are missing")?;
+    if !server.is_file() {
+        return Err("Audio engine files are missing".into());
+    }
     if !python.is_file() {
         return Err(format!("Python executable not found: {}", python.display()));
     }
@@ -1108,14 +1249,8 @@ fn inspect_local_python(
         return Err(format!("Python base interpreter is missing: {broken_home}"));
     }
 
-    let mut command = Command::new(python);
-    command
-        .current_dir(engine)
-        .env("PYTHONUTF8", "1")
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("EASY_RVC_CACHE_DIR", crate::config::assets_cache_dir())
-        .arg(server)
-        .args(["--inspect-torch", "auto"]);
+    let mut command = runtime_probe_command(python, server);
+    command.args(["--inspect-torch", "auto"]);
 
     let output = run_hidden(&mut command, Duration::from_secs(90), state, cancel)?;
     let raw_json = output
@@ -1134,10 +1269,11 @@ fn inspect_local_python(
     };
 
     if info.missing.is_empty() {
-        let summary = if info.ready {
-            info.summary
+        let (summary, validation) = if info.ready {
+            let validation = RuntimeValidation::new(python, detected_backend, &info.summary, info.fingerprint.as_deref());
+            (info.summary, validation)
         } else {
-            verify_runtime(python, server, Some(detected_backend), state, cancel)?
+            verify_runtime(python, server, detected_backend, state, cancel)?
         };
         let root = managed_runtime_dir();
         return Ok(LocalRuntimeProbe::Ready(VerifiedRuntime {
@@ -1145,6 +1281,7 @@ fn inspect_local_python(
             python: python.to_path_buf(),
             backend: Some(detected_backend),
             summary,
+            validation,
         }));
     }
 
@@ -1533,36 +1670,27 @@ fn run_hidden_command(
     run_hidden(&mut command, Duration::from_secs(7200), state, cancel)
 }
 
-pub fn verify_runtime(
+fn verify_runtime(
     python: &Path,
     server: &Path,
-    backend: Option<RuntimeBackend>,
+    backend: RuntimeBackend,
     state: &Arc<Mutex<RuntimeSetupSnapshot>>,
     cancel: &AtomicBool,
-) -> Result<String, String> {
-    let engine = server
-        .parent()
-        .filter(|_| server.is_file())
-        .ok_or("Audio engine files are missing")?;
-    let backend = match backend {
-        Some(RuntimeBackend::Cuda | RuntimeBackend::CudaLegacy) => "cuda",
-        Some(RuntimeBackend::Rocm) => "rocm",
-        None => "auto",
+) -> Result<(String, Option<RuntimeValidation>), String> {
+    if !server.is_file() {
+        return Err("Audio engine files are missing".into());
+    }
+    let kind = match backend {
+        RuntimeBackend::Cuda | RuntimeBackend::CudaLegacy => "cuda",
+        RuntimeBackend::Rocm => "rocm",
     };
-    let mut command = Command::new(python);
-    command
-        .current_dir(engine)
-        .env("PYTHONUTF8", "1")
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("EASY_RVC_CACHE_DIR", crate::config::assets_cache_dir())
-        .arg(server)
-        .args(["--check-runtime", backend]);
+    let mut command = runtime_probe_command(python, server);
+    command.args(["--check-runtime", kind]);
     let output = run_hidden(&mut command, Duration::from_secs(120), state, cancel)?;
-    output
-        .lines()
-        .find_map(|line| line.strip_prefix("Runtime verified: "))
-        .map(str::to_owned)
-        .ok_or("The audio engine returned no verification result".into())
+    let summary = output.lines().find_map(|line| line.strip_prefix("Runtime verified: "))
+        .ok_or("The audio engine returned no verification result")?;
+    let digest = output.lines().find_map(|line| line.strip_prefix("Runtime fingerprint: "));
+    Ok((summary.to_owned(), RuntimeValidation::new(python, backend, summary, digest)))
 }
 
 fn find_system_uv(
@@ -2052,7 +2180,7 @@ fn finalize_verified_runtime(
     cancel: &AtomicBool,
 ) -> Result<VerifiedRuntime, String> {
     update_status(state, SetupPhase::Verifying);
-    let summary = verify_runtime(&ws.venv_py, server, Some(backend), state, cancel)?;
+    let (summary, validation) = verify_runtime(&ws.venv_py, server, backend, state, cancel)?;
     if cancel.load(Ordering::SeqCst) {
         return Err("Installation cancelled".into());
     }
@@ -2060,6 +2188,7 @@ fn finalize_verified_runtime(
         root: runtime_dir.to_owned(),
         python: ws.venv_py,
         backend: Some(backend),
+        validation,
         summary,
     };
     let _ = std::fs::write(ws.venv_dir.join(MANAGED_VENV_MARKER), b"easy-rvc\n");
@@ -2122,11 +2251,15 @@ fn run_reuse_pipeline(
     if let Some(env_root) = candidate.python.parent() {
         let conda_dll_dir = env_root.join("Library").join("bin");
         if conda_dll_dir.is_dir() {
-            let escaped = conda_dll_dir.display().to_string().replace('\\', "\\\\");
+            // Quote paths as Python string literals and retain the directory
+            // handle for the interpreter lifetime, including delayed DLL imports.
+            let quoted = serde_json::to_string(&conda_dll_dir.to_string_lossy())
+                .map_err(|err| err.to_string())?;
             let code = format!(
-                "import os\nif hasattr(os, 'add_dll_directory') and os.path.isdir(r'{escaped}'):\n    os.add_dll_directory(r'{escaped}')\n"
+                "import os\nif hasattr(os, 'add_dll_directory') and os.path.isdir({quoted}):\n    _rvc_dll_dir = os.add_dll_directory({quoted})\n"
             );
-            let _ = std::fs::write(overlay_site.join("sitecustomize.py"), code);
+            std::fs::write(overlay_site.join("sitecustomize.py"), code)
+                .map_err(|err| format!("Could not configure Conda DLL search paths: {err}"))?;
         }
     }
 
@@ -2335,6 +2468,96 @@ fn run_install_pipeline(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "set EASY_RVC_QA_PYTHON to a complete local GPU environment"]
+    fn integration_full_gpu_probe_then_cached_probe_without_activation() {
+        let python = PathBuf::from(std::env::var_os("EASY_RVC_QA_PYTHON").expect("missing GPU interpreter"));
+        let server = std::env::current_dir().unwrap().join("engine/server.py");
+        let mgr = RuntimeManager::new();
+        let start = Instant::now();
+        let LocalRuntimeProbe::Ready(runtime) =
+            inspect_local_python(&python, &server, None, &mgr.state, &mgr.cancel).unwrap()
+        else { panic!("incomplete runtime"); };
+        let full = start.elapsed();
+        let packed = serde_json::to_vec(&runtime).unwrap();
+        let mut saved: VerifiedRuntime = serde_json::from_slice(&packed).unwrap();
+        let start = Instant::now();
+        assert!(cached_runtime_valid(&saved, &server, &mgr.state, &mgr.cancel));
+        eprintln!("Full GPU probe: {full:?}; cached probe: {:?}", start.elapsed());
+        saved.validation.as_mut().unwrap().fingerprint = "0".repeat(64);
+        assert!(!cached_runtime_valid(&saved, &server, &mgr.state, &mgr.cancel));
+    }
+
+    #[test]
+    fn runtime_validation_has_fixed_expiry_and_tracks_gpu_python_and_legacy_activation() {
+        let mut runtime: VerifiedRuntime = serde_json::from_str(
+            r#"{"root":"app","python":"python.exe","summary":"PyTorch 2.11 · GPU","backend":"Rocm"}"#
+        ).unwrap();
+        assert!(runtime.validation.is_none());
+        let mut cache = RuntimeValidation::new(&runtime.python, RuntimeBackend::Rocm,
+            &runtime.summary, Some(&"f".repeat(64))).unwrap();
+        let gpus = vec!["RX 9070".to_owned()];
+        cache.gpus = gpus.clone();
+        let now = cache.verified_at;
+        assert!(cache.is_current(&runtime, now, &gpus));
+        assert!(!cache.is_current(&runtime, now + 86400, &gpus));
+        assert!(!cache.is_current(&runtime, now - 1, &gpus));
+        assert!(!cache.is_current(&runtime, now, &["other GPU".to_owned()]));
+        runtime.python = "moved.exe".into();
+        assert!(!cache.is_current(&runtime, now, &gpus));
+        runtime.python = cache.python.clone();
+        runtime.backend = Some(RuntimeBackend::Cuda);
+        assert!(!cache.is_current(&runtime, now, &gpus));
+        runtime.backend = Some(RuntimeBackend::Rocm);
+        cache.dependencies_complete = false;
+        assert!(!cache.is_current(&runtime, now, &gpus));
+    }
+
+    #[test]
+    fn skip_retains_choices_and_only_the_requested_verified_candidate_interrupts_discovery() {
+        let mgr = RuntimeManager::new();
+        {
+            let mut snap = mgr.state.lock().unwrap();
+            snap.phase = SetupPhase::ScanningDisks;
+            snap.candidates.push(ReusableLocalTorch {
+                python: "found.exe".into(), site_packages: "site".into(),
+                backend: RuntimeBackend::Cuda, torch_version: "2.10".into(),
+                missing: vec!["soundfile".into()],
+            });
+        }
+        mgr.reuse_during_scan(Path::new("unprobed.exe"));
+        assert!(!mgr.cancel.load(Ordering::SeqCst));
+        mgr.skip_scan();
+        assert!(finish_discovery(Ok(LocalRuntimeProbe::NotFound), &mgr.state, &mgr.cancel).is_err());
+        assert_eq!(mgr.snapshot().candidates.len(), 1);
+        mgr.cancel.store(false, Ordering::SeqCst);
+        mgr.skip_scan.store(false, Ordering::SeqCst);
+        mgr.reuse_during_scan(Path::new("found.exe"));
+        assert!(mgr.cancel.load(Ordering::SeqCst));
+        let picked = finish_discovery(Err("cancelled".into()), &mgr.state, &mgr.cancel);
+        assert!(matches!(picked, Ok(LocalRuntimeProbe::ReusableTorch(c)) if c.python == Path::new("found.exe")));
+        assert!(!mgr.cancel.load(Ordering::SeqCst));
+        assert_eq!(mgr.snapshot().phase, SetupPhase::Preparing);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn discovers_portable_comfy_and_sovits_before_disk_scan() {
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("easy-rvc-portable-scan-{suffix}"));
+        let _cleanup = PendingEnvironment(Some(root.clone()));
+        let paths = [root.join(r"ComfyUI_windows_portable\python_embeded\python.exe"),
+            root.join(r"GPT-SoVITS\runtime\python.exe"), root.join(r"ComfyUI\.venv\Scripts\python.exe")];
+        for file in &paths {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"").unwrap();
+        }
+        let mut found = Vec::new();
+        push_env_root_pythons(&mut found, &mut HashSet::new(), &root);
+        assert!(paths.iter().all(|p| found.contains(p)));
+    }
+
     #[test]
     fn runtime_selection_prefers_complete_then_fewest_missing_and_honors_cancel() {
         let cancel = AtomicBool::new(false);
@@ -2344,7 +2567,7 @@ mod tests {
             missing: vec!["missing".into(); count],
         });
         let ready = LocalRuntimeProbe::Ready(VerifiedRuntime {
-            root: "runtime".into(), python: "complete.exe".into(), backend: None, summary: String::new(),
+            root: "runtime".into(), python: "complete.exe".into(), backend: None, summary: String::new(), validation: None,
         });
         let probes = [incomplete(1), ready].into_iter().chain(std::iter::once_with(|| panic!("late probe")));
         assert!(matches!(best_runtime(probes, &cancel), Ok(LocalRuntimeProbe::Ready(_))));
