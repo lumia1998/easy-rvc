@@ -183,6 +183,7 @@ impl EasyRvcApp {
                 SetupPhase::NeedsInstall | SetupPhase::Failed | SetupPhase::Cancelled | SetupPhase::Idle
             );
         let can_rescan = !self.runtime_ready && !phase.is_busy();
+        let can_pick = self.can_pick_runtime_python();
 
         let (tone, status) = if self.runtime_ready {
             (StatusTone::Positive, s.t("已就绪", "Ready"))
@@ -476,7 +477,11 @@ impl EasyRvcApp {
                 div()
                     .text_size(px(12.0))
                     .text_color(sp.text_secondary)
-                    .child(runtime.summary)
+                    .child(format!("{} · {}", runtime.summary, runtime.python.display()))
+            }))
+            .children(self.runtime_setup.reuse_details.as_ref().map(|detail| {
+                div().text_size(px(12.0)).text_color(sp.text_secondary)
+                    .child(format!("{} {detail}", s.t("复用环境及需补齐的依赖", "Reused Python and missing packages")))
             }))
             .children(
                 (can_install && !self.runtime_ready)
@@ -486,7 +491,7 @@ impl EasyRvcApp {
                 (slot == 1 && !self.runtime_ready)
                     .then(|| self.render_download_mirror_row(slot, s, sp, cx)),
             )
-            .children((can_install || can_rescan).then(|| {
+            .children((can_install || can_rescan || can_pick).then(|| {
                 h_flex()
                     .items_center()
                     .gap(px(8.0))
@@ -515,6 +520,13 @@ impl EasyRvcApp {
                             s.t("重新扫描", "Rescan"),
                             false,
                             cx.listener(|this, _, _, cx| this.rescan_runtime(cx)),
+                        )
+                    }))
+                    .children(can_pick.then(|| {
+                        action_button(
+                            ("pick-runtime-python", slot), sp, ActionTone::Soft, Some(IconName::FolderOpen),
+                            s.t("选择已有的 python.exe", "Select an existing python.exe"),
+                            false, cx.listener(|this, _, _, cx| this.pick_runtime_python(cx)),
                         )
                     }))
             }))

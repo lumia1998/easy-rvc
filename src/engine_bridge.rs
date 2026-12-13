@@ -57,6 +57,7 @@ pub struct EngineTelemetry {
     pub model_load_started_at: Option<Instant>,
     pub model_error: Option<String>,
     pub engine_crashed: bool,
+    pub lost_device: Option<String>,
     pub input_device: Option<String>,
     pub monitor_device: Option<String>,
     pub torch_available: bool,
@@ -90,6 +91,7 @@ impl Default for EngineTelemetry {
             model_load_started_at: None,
             model_error: None,
             engine_crashed: false,
+            lost_device: None,
             input_device: None,
             monitor_device: None,
             torch_available: false,
@@ -133,6 +135,7 @@ pub struct StartEngineParams {
     pub model_path: String,
     pub index_path: String,
     pub input_device: Option<String>,
+    pub input_device_id: Option<String>,
     pub output_device: Option<String>,
     pub virtual_output: bool,
     pub monitor_device: Option<String>,
@@ -405,8 +408,9 @@ impl EngineBridge {
             if t.process_id != Some(pid) {
                 return;
             }
-            let was_in_use = t.running || t.starting;
+            let was_in_use = t.running || t.starting || t.lost_device.is_some();
             t.connected = false;
+            t.lost_device = None;
             t.running = false;
             t.starting = false;
             t.process_exited_for_pid = Some(pid);
@@ -448,12 +452,18 @@ impl EngineBridge {
         let Ok(mut t) = telemetry.lock() else {
             return;
         };
-        if t.process_id != Some(pid)
-            || v.get("request_id").and_then(Value::as_u64).is_some_and(|id| id != t.request_id)
+        let request = v.get("request_id").and_then(Value::as_u64);
+        if t.process_id != Some(pid) || request.is_some_and(|id| id != t.request_id) {
+            return;
+        }
+        let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+        // A lost stream is terminal. A fresh start or explicit stop advances
+        // the request number and clears lost_device before dispatch.
+        if (kind == "device_lost" && (request != Some(t.request_id) || !(t.running || t.starting)))
+            || (t.lost_device.is_some() && !matches!(kind, "log" | "ready" | "error"))
         {
             return;
         }
-        let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
         let current_sound = v.get("sfx_playback_id").and_then(Value::as_u64) == Some(t.sfx_playback_id);
         match kind {
             "ready" => {
@@ -483,11 +493,25 @@ impl EngineBridge {
                 if let Some(mb) = v.get("model_vram_mb").and_then(|x| x.as_f64()) {
                     t.model_vram_mb = mb as f32;
                 }
-                if current_sound {
+                if current_sound && !t.sfx_finished {
                     t.sfx_path = v.get("sfx_path").and_then(Value::as_str).map(str::to_owned);
                     t.sfx_playing = t.sfx_path.is_some();
                     t.sfx_finished = !t.sfx_playing;
                 }
+            }
+            "device_lost" => {
+                t.lost_device = Some(v.get("device").and_then(Value::as_str).unwrap_or("audio").into());
+                t.running = false;
+                t.starting = false;
+                t.rms_db = -90.0;
+                t.gated = true;
+                t.latency_ms = 0.0;
+                t.sfx_playing = false;
+                t.sfx_finished = false;
+                t.sfx_path = None;
+                t.model_load = ModelLoadState::Idle;
+                t.model_stage_detail = None;
+                t.model_load_started_at = None;
             }
             "state" => {
                 t.running = v.get("running").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -528,7 +552,7 @@ impl EngineBridge {
                     t.rms_db = -90.0;
                     t.gated = true;
                     t.latency_ms = 0.0;
-                    t.model_vram_mb = 0.0;
+                    t.model_vram_mb = v.get("model_vram_mb").and_then(Value::as_f64).unwrap_or(0.0) as f32;
                 }
             }
             "model_progress" => {
@@ -588,7 +612,7 @@ impl EngineBridge {
                     t.error_seq += 1;
                 }
             }
-            "sfx_stopped" => {
+            "sfx_stopped" if current_sound => {
                 t.sfx_playing = false;
                 t.sfx_path = None;
             }
@@ -652,6 +676,7 @@ impl EngineBridge {
             t.sfx_finished = false;
             t.model_error = None;
             t.engine_crashed = false;
+            t.lost_device = None;
             t.model_stage_detail = None;
             t.model_load_started_at = if has_model { Some(Instant::now()) } else { None };
             t.model_load = if has_model {
@@ -669,6 +694,7 @@ impl EngineBridge {
             "model_path": params.model_path,
             "index_path": params.index_path,
             "input_device": params.input_device,
+            "input_device_id": params.input_device_id,
             "output_device": params.output_device,
             "virtual_output": params.virtual_output,
             "monitor_device": params.monitor_device,
@@ -755,15 +781,21 @@ impl EngineBridge {
     }
 
     pub fn stop_sfx(&self) {
-        if let Ok(mut telemetry) = self.telemetry.lock() {
+        let playback_id = {
+            let Ok(mut telemetry) = self.telemetry.lock() else {
+                return;
+            };
             telemetry.sfx_playback_id += 1;
             telemetry.sfx_playing = false;
             telemetry.sfx_path = None;
             telemetry.sfx_finished = false;
-        }
+            telemetry.sfx_playback_id
+        };
         if let Ok(mut handle) = self.handle.lock() {
             if let Some(handle) = handle.as_mut() {
-                let _ = Self::write_command(handle, json!({ "cmd": "stop_sfx" }));
+                let _ = Self::write_command(handle, json!({
+                    "cmd": "stop_sfx", "sfx_playback_id": playback_id,
+                }));
             }
         }
     }
@@ -890,6 +922,7 @@ impl EngineBridge {
             t.request_id += 1;
             t.sfx_playback_id += 1;
             t.running = false;
+            t.lost_device = None;
             t.starting = false;
             t.input_device = None;
             t.monitor_device = None;
@@ -982,6 +1015,31 @@ mod tests {
     use crate::runtime_setup::check_venv_home_valid;
 
     #[test]
+    fn lost_stream_is_terminal_but_not_a_stop_ack() {
+        let t = Arc::new(Mutex::new(EngineTelemetry {
+            process_id: Some(42), request_id: 12, running: true,
+            model_load: ModelLoadState::WarmingUp,
+            sfx_playback_id: 3, sfx_playing: true,
+            ..EngineTelemetry::default()
+        }));
+        let send = |event: Value| EngineBridge::apply_event(&t, 42, &event);
+        send(json!({"type":"device_lost", "request_id":11}));
+        send(json!({"type":"device_lost"}));
+        send(json!({"type":"sfx_stopped","request_id":12,"sfx_playback_id":2}));
+        assert!(t.lock().unwrap().running);
+        assert!(t.lock().unwrap().sfx_playing);
+        send(json!({"type":"device_lost","request_id":12,"device":"input"}));
+        send(json!({"type":"state","request_id":12,"running":true}));
+        send(json!({"type":"model_progress","request_id":12,"stage":"ready"}));
+        send(json!({"type":"sfx_started","request_id":12,"sfx_playback_id":3}));
+        let snap = t.lock().unwrap();
+        assert_eq!(snap.lost_device.as_deref(), Some("input"));
+        assert_eq!(snap.model_load, ModelLoadState::Idle);
+        assert_eq!(snap.stop_ack_request_id(), 0);
+        assert!(!snap.running && !snap.sfx_playing);
+    }
+
+    #[test]
     fn soundpad_completion_only_uses_the_latest_clip() {
         let t = Arc::new(Mutex::new(EngineTelemetry {
             process_id: Some(42),
@@ -998,6 +1056,7 @@ mod tests {
         metrics(9, Some("clip.wav"));
         assert!(t.lock().unwrap().sfx_playing);
         metrics(9, None);
+        metrics(9, Some("late.wav"));
         EngineBridge::apply_event(&t, 42, &json!({
             "type": "sfx_started", "sfx_playback_id": 9, "path": "clip.wav",
         }));
@@ -1240,6 +1299,7 @@ mod tests {
                 model_path: "demo.pth".into(),
                 index_path: String::new(),
                 input_device: None,
+                input_device_id: None,
                 output_device: None,
                 virtual_output: true,
                 monitor_device: None,

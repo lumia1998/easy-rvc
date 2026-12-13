@@ -27,6 +27,15 @@ from rvc.realtime.utils.torch import AudioProcessorTorch, IndexWrapper
 _CACHE_LOCK = threading.Lock()
 _HUBERT_CACHE: dict[tuple, torch.nn.Module] = {}
 _F0_CACHE: dict[tuple, object] = {}
+_WARMUP_STREAMS = {}
+
+
+def graph_warmup_stream(device):
+    # BLAS allocates a workspace per stream. Model work is serialized by the engine.
+    with _CACHE_LOCK:
+        if device not in _WARMUP_STREAMS:
+            _WARMUP_STREAMS[device] = torch.cuda.Stream(device=device)
+        return _WARMUP_STREAMS[device]
 
 
 def clear_runtime_caches() -> None:
@@ -34,6 +43,7 @@ def clear_runtime_caches() -> None:
     with _CACHE_LOCK:
         _HUBERT_CACHE.clear()
         _F0_CACHE.clear()
+        _WARMUP_STREAMS.clear()
 
 
 class RealtimeVoiceConverter:
@@ -154,6 +164,9 @@ class Realtime_Pipeline:
         # Reusable GPU scalar tensors keep pitch changes and p_len graph-safe with zero recapture.
         self._p_len_tensor = torch.zeros(1, device=self.device, dtype=torch.int64)
         self._f0_scale = torch.ones(1, device=self.device, dtype=torch.float32)
+        self._index_weight = torch.zeros(1, device=self.device, dtype=self.dtype)
+        self._index_rate = 0.0
+        self.index_generation = 0
         self._graph_cache = None
         self._graph_failed = False
 
@@ -315,7 +328,7 @@ class Realtime_Pipeline:
                 if retrieved is not None:
                     if self.use_f0 and protect < 0.5:
                         feats0 = feats.clone()
-                    queries.lerp_(retrieved, index_rate)
+                    queries.lerp_(retrieved, self._index_weight)
 
             if raw_index:
                 project = self.hubert_model.final_proj
@@ -373,13 +386,19 @@ class Realtime_Pipeline:
         return out_audio
 
     def prepare_index(self, index_rate):
-        """Load retrieval data only while it is used, outside CUDA/HIP capture."""
+        """Update blend weight in place. Only replacing index buffers invalidates a graph."""
+        if index_rate != self._index_rate:
+            self._index_weight.fill_(index_rate)
+            self._index_rate = index_rate
         if index_rate <= 0:
             if self.index.load_attempted:
+                self._graph_cache = None
                 self.index.unload()
+                self.index_generation += 1
         elif not self.index.load_attempted:
             self._graph_cache = None
             self.index.load(device=self.device, dtype=self.dtype)
+            self.index_generation += 1
 
     def voice_conversion(self, audio, pitch, pitchf, f0_up_key=0, **options):
         self._f0_scale.fill_(2.0 ** (f0_up_key / 12.0))
@@ -396,12 +415,13 @@ class Realtime_Pipeline:
             self._graph_cache = None
             return self._voice_conversion(audio, pitch, pitchf, **options)
 
-        # f0_up_key is intentionally excluded: self._f0_scale updates in-place with zero recapture.
+        # Both pitch and retrieval strength are live device tensors.
         key = (
             audio.data_ptr(),
             pitch.data_ptr() if pitch is not None else None,
             pitchf.data_ptr() if pitchf is not None else None,
-            tuple(sorted(options.items())),
+            tuple(sorted((k, v) for k, v in options.items() if k != "index_rate")),
+            self.index_generation,
             id(self.vc.net_g),
             id(self.hubert_model),
             id(self.f0_model),
@@ -419,7 +439,7 @@ class Realtime_Pipeline:
             original_stream = torch.cuda.current_stream(self.device)
             warmup_stream = None
             try:
-                warmup_stream = torch.cuda.Stream(device=self.device)
+                warmup_stream = graph_warmup_stream(self.device)
                 warmup_stream.wait_stream(original_stream)
                 with torch.cuda.stream(warmup_stream):
                     for _ in range(2):

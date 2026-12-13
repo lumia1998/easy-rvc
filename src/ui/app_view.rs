@@ -57,6 +57,7 @@ pub struct EasyRvcApp {
     handled_error_seq: u64,
     pub(super) pending_hide_vbcable_stop_id: Option<u64>,
     pub audio_env: AudioEnvironment,
+    pub(super) mic_follow: super::audio_follow::MicFollow,
     pub engine: Arc<EngineBridge>,
     pub telemetry: EngineTelemetry,
     pub local_sfx: LocalSfxPlayer,
@@ -93,7 +94,8 @@ pub struct EasyRvcApp {
     pub(super) pending_audio_start: Option<PendingAudioStart>,
     pub(super) pending_soundpad_cleanup: Option<Instant>,
     pub(super) folder_picker_open: bool,
-    pub(super) preset_sounds_downloading: bool,
+    pub(super) preset_download: Option<std::sync::mpsc::Receiver<(usize, usize)>>,
+    pub(super) preset_progress: (usize, usize),
     pub hwnd_raw: isize,
     pub minimized_to_tray: bool,
     pub show_close_dialog: bool,
@@ -146,6 +148,14 @@ impl EasyRvcApp {
         });
         config.hydrate_model_sidecars(&models);
         let mut config_dirty = config.sync_soundpad_hotkeys(&sounds);
+        if let Some(key) = config.preferred_input_device.as_deref() {
+            if let Some(mic) = audio_env.select_mic(Some(key), None, None) {
+                if key != mic.id {
+                    config.preferred_input_device = Some(mic.id.clone());
+                    config_dirty = true;
+                }
+            }
+        }
 
         let valid_selected = config
             .selected_model_path
@@ -192,6 +202,7 @@ impl EasyRvcApp {
             EngineBridge::resolve_server_script(),
             extra_probe_roots,
             config.download_mirror.use_china_mirrors(),
+            None,
         );
         let initial_strings = Strings::new(config.language.resolve());
         let tray = TrayController::new(initial_strings);
@@ -346,6 +357,7 @@ impl EasyRvcApp {
             soundpad_output: initial_soundpad_output,
             soundpad_app_output: None,
             standalone_soundpad_mic: false,
+            mic_follow: Default::default(),
             next_app_output_check: Instant::now(),
             direct_app_check_in_flight: false,
             app_audio_generation: 0,
@@ -388,7 +400,8 @@ impl EasyRvcApp {
             pending_audio_start: None,
             pending_soundpad_cleanup: None,
             folder_picker_open: false,
-            preset_sounds_downloading: false,
+            preset_download: None,
+            preset_progress: (0, 0),
             hwnd_raw,
             minimized_to_tray: false,
             show_close_dialog: false,
@@ -531,7 +544,12 @@ impl EasyRvcApp {
         }
 
         self.check_direct_app_output(cx);
+        if let Some(progress) = self.preset_download.as_ref().and_then(|rx| rx.try_iter().last()) {
+            self.preset_progress = progress;
+            cx.notify();
+        }
         let snap = self.engine.snapshot();
+        self.poll_audio_devices(&snap, cx);
         let mut has_tick_error = false;
         let model_changed = snap.model_load != self.telemetry.model_load
             || snap.model_error != self.telemetry.model_error
@@ -601,9 +619,19 @@ impl EasyRvcApp {
         }
         if !self.runtime_ready {
             if let Some(runtime) = rt_snap.verified_runtime.clone() {
+                if self.engine.verified_runtime().is_some() {
+                    // Drop the idle child: its process still uses the old Python.
+                    self.engine.shutdown();
+                }
                 self.engine.set_runtime(runtime);
                 self.runtime_ready = true;
                 self.runtime_free_gib = available_gib(&self.runtime_root);
+                rt_changed = true;
+            } else if !rt_snap.phase.is_busy() && self.engine.verified_runtime().is_some() {
+                self.runtime_ready = true;
+                if let Some(error) = rt_snap.error.clone() {
+                    self.banner_notice = Some(BannerNotice::error(error));
+                }
                 rt_changed = true;
             }
         }
@@ -715,14 +743,20 @@ impl EasyRvcApp {
         telemetry: &EngineTelemetry,
         has_tick_error: &mut bool,
     ) -> bool {
+        if telemetry.lost_device.is_some() {
+            // Never route a broken startup or process stale soundpad completion events.
+            return false;
+        }
         let start_failed = self.pending_audio_start.as_ref().is_some_and(|start| {
             start.request_id == telemetry.request_id()
                 && !telemetry.running
                 && telemetry.last_error.is_some()
         });
         let model_failed = self.enabled && telemetry.model_load == ModelLoadState::Failed;
-        let disconnected = self.telemetry.running && !telemetry.connected && !telemetry.running;
+        let disconnected = (self.telemetry.running || self.telemetry.lost_device.is_some())
+            && !telemetry.connected && !telemetry.running;
         if start_failed || model_failed || disconnected {
+            self.mic_follow.reset_session();
             self.enabled = false;
             self.preview_only = false;
             self.mic_route_active = false;
@@ -851,7 +885,12 @@ impl EasyRvcApp {
     pub(super) fn route_microphone(&mut self, cable_capture_id: String) -> Result<(), String> {
         self.config.restore_recording_route()?;
         let backup = capture_recording_route(cable_capture_id)?;
-        self.config.mic_route_backup = Some(backup.clone());
+        self.config.mic_route_backup = Some(if self.enabled {
+            self.audio_env = inspect_audio_environment();
+            backup.for_restore(&self.mic_follow.initial_roles, &self.audio_env)
+        } else {
+            backup.clone()
+        });
         if let Err(error) = self.config.save_checked() {
             self.config.mic_route_backup = None;
             return Err(format!("无法保存麦克风恢复记录，默认设备未切换：{error}"));
@@ -861,6 +900,12 @@ impl EasyRvcApp {
                 Ok(()) => Err(error),
                 Err(restore_error) => Err(format!("{error}。{restore_error}")),
             };
+        }
+        // The client can take only eCommunications during model warm-up,
+        // between start selection and routing. The backup is the last snapshot
+        // before VB-CABLE masks those roles.
+        if self.enabled {
+            self.mic_follow.observe_roles(&self.audio_env, backup.previous());
         }
         self.mic_route_active = true;
         Ok(())

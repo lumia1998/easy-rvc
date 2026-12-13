@@ -24,9 +24,8 @@ impl EasyRvcApp {
         let vb_unavailable = self.audio_env.vbcable_installed_but_unavailable();
         let mics = self.audio_env.physical_mics();
         let preferred = self.config.preferred_input_device.clone();
-        let resolved_auto_name = self
-            .audio_env
-            .default_physical_mic()
+        let resolved_auto_name = self.mic_follow
+            .selected(&self.audio_env, None)
             .map(|d| d.name.clone());
         let effective_mic_name = self
             .effective_input_mic()
@@ -62,16 +61,16 @@ impl EasyRvcApp {
 
         // Build unified mic choices: Auto + detected physical mics
         let auto_label = match &resolved_auto_name {
-            Some(name) if s.is_zh() => format!("自动跟随系统默认麦克风（当前：{name}）"),
-            Some(name) if s.is_ja() => format!("Windows の既定マイクに自動追従（現在：{name}）"),
-            Some(name) => format!("Auto-follow System Default (Active: {name})"),
+            Some(name) if s.is_zh() => format!("自动选麦（跟随 SteamVR，当前：{name}）"),
+            Some(name) if s.is_ja() => format!("マイク自動選択（SteamVR 連動、現在：{name}）"),
+            Some(name) => format!("Auto-select mic with SteamVR (Current: {name})"),
             None => s
                 .t("自动跟随系统默认麦克风", "Auto-follow System Default")
                 .into(),
         };
         let mut mic_choices: Vec<(Option<String>, String)> = vec![(None, auto_label)];
         for dev in mics {
-            mic_choices.push((Some(dev.name.clone()), dev.name.clone()));
+            mic_choices.push((Some(dev.id.clone()), dev.name.clone()));
         }
 
         // Use a single aligned column so long and short device names stay visually level.

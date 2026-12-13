@@ -171,16 +171,16 @@ impl EasyRvcApp {
                     .items_center()
                     .gap(px(8.0))
                     .child({
-                        let downloading = self.preset_sounds_downloading;
+                        let downloading = self.preset_download.is_some();
                         let mut btn = action_button(
                             "sfx-download-presets",
                             sp,
                             ActionTone::Soft,
                             Some(IconName::Download),
                             if downloading {
-                                s.t("下载中", "Downloading")
+                                self.preset_download_label()
                             } else {
-                                s.t("默认音效", "Default Sounds")
+                                s.t("默认音效", "Default Sounds").to_string()
                             },
                             false,
                             cx.listener(move |this, _, _, cx| {
@@ -438,16 +438,16 @@ impl EasyRvcApp {
                     h_flex()
                         .gap(px(8.0))
                         .child({
-                            let downloading = self.preset_sounds_downloading;
+                            let downloading = self.preset_download.is_some();
                             let mut btn = pill_button(
                                 "sfx-download-presets-empty",
                                 sp,
                                 PillTone::Accent,
                                 Some(IconName::Download),
                                 if downloading {
-                                    s.t("下载中", "Downloading")
+                                    self.preset_download_label()
                                 } else {
-                                    s.t("拉取默认音效", "Get Default Sounds")
+                                    s.t("拉取默认音效", "Get Default Sounds").to_string()
                                 },
                                 false,
                                 cx.listener(move |this, _, _, cx| {

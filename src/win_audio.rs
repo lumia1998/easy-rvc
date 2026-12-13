@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-type RoleDefaults = [Option<String>; 3];
+pub(crate) type RoleDefaults = [Option<String>; 3];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MicRouteBackup {
@@ -13,6 +13,33 @@ pub struct MicRouteBackup {
 }
 
 impl MicRouteBackup {
+    pub fn previous(&self) -> &RoleDefaults {
+        &self.previous
+    }
+
+    /// Only the saved restore targets should use pre-warm-up desktop IDs.
+    /// The immediate apply operation must still compare against the live IDs.
+    pub fn for_restore(&self, initial: &RoleDefaults, env: &AudioEnvironment) -> Self {
+        let mut backup = self.clone();
+        for (index, hijacked) in env.vr_roles(&self.previous).iter().enumerate() {
+            if hijacked.is_some() && env.capture_devices.iter().any(|d| {
+                initial[index].as_ref() == Some(&d.id)
+                    && !d.is_virtual_cable && !d.is_vr_mic() && !is_hard_dummy_capture(&d.name)
+            }) {
+                backup.previous[index] = initial[index].clone();
+            }
+        }
+        backup
+    }
+
+    pub fn restrict_to(&mut self, confirmed: &RoleDefaults) {
+        for (id, expected) in self.previous.iter_mut().zip(confirmed) {
+            if id != expected {
+                *id = None;
+            }
+        }
+    }
+
     pub fn from_legacy(cable_id: String, original: &str) -> Self {
         Self { cable_id, previous: std::array::from_fn(|_| Some(original.into())) }
     }
@@ -38,9 +65,17 @@ pub struct AudioEndpoint {
     pub is_virtual_cable: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+impl AudioEndpoint {
+    pub fn is_vr_mic(&self) -> bool {
+        is_vr_headset_audio(&self.name) && !is_hard_dummy_capture(&self.name)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AudioEnvironment {
     pub capture_devices: Vec<AudioEndpoint>,
+    // eConsole, eMultimedia and eCommunications can point at different microphones.
+    pub capture_defaults: RoleDefaults,
     pub render_devices: Vec<AudioEndpoint>,
     pub vbcable_render: Option<AudioEndpoint>,
     pub vbcable_capture: Option<AudioEndpoint>,
@@ -71,92 +106,92 @@ impl AudioEnvironment {
             .collect()
     }
 
-    pub fn default_physical_mic(&self) -> Option<&AudioEndpoint> {
-        let default_speaker = self.default_physical_speaker();
-        let speaker_token = default_speaker.and_then(|d| device_hardware_token(&d.name));
-        let speaker_vr_vendor = default_speaker.and_then(|d| vr_vendor_tag(&d.name));
+    pub fn vr_roles(&self, roles: &RoleDefaults) -> RoleDefaults {
+        std::array::from_fn(|i| {
+            let id = roles[i].as_ref()?;
+            self.capture_devices.iter()
+                .find(|d| d.id == *id && !d.is_virtual_cable && d.is_vr_mic())
+                .map(|d| d.id.clone())
+        })
+    }
 
+    pub fn vr_input<'a>(&'a self, roles: &RoleDefaults) -> Option<&'a AudioEndpoint> {
+        // A communications-only takeover is a stronger signal than a stale
+        // speaker. When conflicting clients own different roles, favor voice.
+        [2, 0, 1].into_iter().find_map(|i| {
+            let id = roles[i].as_ref()?;
+            self.capture_devices.iter()
+                .find(|d| d.id == *id && !d.is_virtual_cable && d.is_vr_mic())
+        })
+    }
+
+    pub fn default_physical_mic(&self) -> Option<&AudioEndpoint> {
+        self.auto_mic(None, None)
+    }
+
+    /// The default capture endpoint is usually our own cable while streaming.
+    /// Use the active headset as evidence, never the order of installed VR drivers.
+    pub fn auto_mic(&self, desktop: Option<&str>, active: Option<&str>) -> Option<&AudioEndpoint> {
+        let usable = || self.capture_devices.iter().filter(|d| {
+            !d.is_virtual_cable && !is_hard_dummy_capture(&d.name)
+        });
+        let current = usable().find(|d| Some(d.id.as_str()) == active);
+        let default = usable().find(|d| d.is_default);
         if self.steamvr_running {
-            // SteamVR active (VR mode):
-            // 1. Trust Windows' current default capture device (Pico Connect / Virtual Desktop /
-            //    Oculus / ALVR automatically set it, or the user explicitly kept a desk headset).
-            //    Still exclude hard loopback / remote-desktop dummy devices like Pico Streaming Speaker.
-            return self
-                .capture_devices
-                .iter()
-                .find(|d| d.is_default && !d.is_virtual_cable && !is_hard_dummy_capture(&d.name))
-                // 2. Match the active default speaker's VR vendor (e.g. Pico Streaming Speaker ->
-                //    PicoStreamingMicrophone, Virtual Desktop Audio -> Virtual Desktop Audio) or
-                //    exact hardware token.
-                .or_else(|| {
-                    if let Some(vendor) = speaker_vr_vendor {
-                        if let Some(found) = self.capture_devices.iter().find(|d| {
-                            !d.is_virtual_cable
-                                && !is_hard_dummy_capture(&d.name)
-                                && vr_vendor_tag(&d.name) == Some(vendor)
-                        }) {
-                            return Some(found);
-                        }
-                    }
-                    let token = speaker_token.as_deref()?;
-                    self.capture_devices.iter().find(|d| {
-                        !d.is_virtual_cable
-                            && !is_hard_dummy_capture(&d.name)
-                            && device_hardware_token(&d.name).as_deref() == Some(token)
-                    })
-                })
-                // 3. Prefer any real VR headset mic when SteamVR is running.
-                .or_else(|| {
-                    self.capture_devices.iter().find(|d| {
-                        !d.is_virtual_cable
-                            && !is_hard_dummy_capture(&d.name)
-                            && is_vr_headset_audio(&d.name)
-                    })
-                })
-                // 4. Otherwise any real desktop mic, then any non-VB-CABLE capture device.
-                .or_else(|| {
-                    self.capture_devices
-                        .iter()
-                        .find(|d| !d.is_virtual_cable && !is_hard_dummy_capture(&d.name))
-                })
-                .or_else(|| self.capture_devices.iter().find(|d| !d.is_virtual_cable));
+            if let Some(mic) = self.vr_input(&self.capture_defaults)
+                .or_else(|| default.filter(|d| d.is_vr_mic()))
+            {
+                return Some(mic);
+            }
+            let vendor = self.render_devices.iter()
+                .find(|d| d.is_default && !d.is_virtual_cable && !is_hard_dummy_render(&d.name))
+                .and_then(|d| vr_vendor_tag(&d.name));
+            if let Some(tag) = vendor {
+                if let Some(mic) = usable().find(|d| vr_vendor_tag(&d.name) == Some(tag)) {
+                    return Some(mic);
+                }
+            }
+            if let Some(mic) = default.or(current) {
+                return Some(mic);
+            }
         }
 
-        // Desktop mode (SteamVR not running): deprioritize idle VR drivers below desktop physical mics.
-        // 1. Prefer current Windows default capture device if it's a real desktop physical mic.
-        self.capture_devices
-            .iter()
-            .find(|d| {
-                d.is_default
-                    && !d.is_virtual_cable
-                    && !is_hard_dummy_capture(&d.name)
-                    && !is_vr_headset_audio(&d.name)
-            })
-            // 2. Prefer a desktop physical mic matching the current default headset/speaker (e.g. HyperX Cloud III).
+        let desk = || usable().filter(|d| !d.is_vr_mic());
+        let remembered = desk().find(|d| Some(d.id.as_str()) == desktop);
+        // Some streaming drivers leave their virtual endpoint marked default after exit.
+        if active.is_some() && current.is_none_or(AudioEndpoint::is_vr_mic) && remembered.is_some() {
+            return remembered;
+        }
+        default.filter(|d| !d.is_vr_mic())
+            .or(remembered)
             .or_else(|| {
-                let token = speaker_token.as_deref()?;
-                self.capture_devices.iter().find(|d| {
-                    !d.is_virtual_cable
-                        && !is_hard_dummy_capture(&d.name)
-                        && !is_vr_headset_audio(&d.name)
-                        && device_hardware_token(&d.name).as_deref() == Some(token)
-                })
+                let token = device_hardware_token(&self.default_physical_speaker()?.name)?;
+                desk().find(|d| device_hardware_token(&d.name).as_deref() == Some(&token))
             })
-            // 3. Otherwise prefer any real desktop hardware mic (e.g. HyperX / Realtek / USB headset).
-            .or_else(|| {
-                self.capture_devices.iter().find(|d| {
-                    !d.is_virtual_cable
-                        && !is_hard_dummy_capture(&d.name)
-                        && !is_vr_headset_audio(&d.name)
-                })
-            })
-            // 4. Fallback to any non-dummy capture device (including VR mics), then any non-VB-CABLE device.
-            .or_else(|| {
-                self.capture_devices
-                    .iter()
-                    .find(|d| !d.is_virtual_cable && !is_hard_dummy_capture(&d.name))
-            })
-            .or_else(|| self.capture_devices.iter().find(|d| !d.is_virtual_cable))
+            .or_else(|| desk().next())
+            .or(current)
+            .or(default)
+            .or_else(|| usable().next())
+    }
+
+    pub fn select_mic(&self, manual: Option<&str>, desktop: Option<&str>, active: Option<&str>) -> Option<&AudioEndpoint> {
+        match manual {
+            Some(key) => {
+                let devices = || self.capture_devices.iter().filter(|d| !d.is_virtual_cable);
+                if let Some(mic) = devices().find(|d| d.id == key) {
+                    return Some(mic);
+                }
+                // Older preferences stored friendly names, not endpoint IDs.
+                // Reject duplicate names rather than silently opening the wrong mic.
+                if key.starts_with("{0.") {
+                    return None;
+                }
+                let mut matches = devices().filter(|d| d.name == key);
+                let first = matches.next()?;
+                matches.next().is_none().then_some(first)
+            }
+            None => self.auto_mic(desktop, active),
+        }
     }
 
     pub fn default_physical_speaker(&self) -> Option<&AudioEndpoint> {
@@ -209,6 +244,7 @@ fn is_hard_dummy_capture(name: &str) -> bool {
     let low = name.to_lowercase();
     is_hard_dummy_render(name)
         || low.contains("streaming speaker")
+        || low.contains("streamingspeaker")
         || low.contains("stereo mix")
         || low.contains("立体声混音")
         || low.contains("(mic device)")
@@ -226,16 +262,7 @@ fn is_hard_dummy_render(name: &str) -> bool {
 
 /// VR headset streaming audio devices (deprioritized on desktop, trusted/prioritized when SteamVR runs).
 fn is_vr_headset_audio(name: &str) -> bool {
-    let low = name.to_lowercase();
-    low.contains("pico")
-        || low.contains("virtual desktop")
-        || low.contains("vdvad")
-        || low.contains("oculus")
-        || low.contains("quest")
-        || low.contains("alvr")
-        || low.contains("steam streaming")
-        || low.contains("valve index")
-        || low.contains("vive")
+    vr_vendor_tag(name).is_some()
 }
 
 fn vr_vendor_tag(name: &str) -> Option<&'static str> {
@@ -551,6 +578,7 @@ mod win_impl {
             };
 
             AudioEnvironment {
+                capture_defaults: role_defaults(&enumerator, eCapture).unwrap_or_default(),
                 capture_devices,
                 render_devices,
                 vbcable_render,
@@ -1090,6 +1118,30 @@ pub fn open_url(_url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warmup_takeover_saves_desktop_and_reclaim_does_not_touch_changed_roles() {
+        let desktop = AudioEndpoint {
+            id: "desk".into(), name: "USB Mic".into(), is_default: false, is_virtual_cable: false,
+        };
+        let vr = AudioEndpoint { id: "vd".into(), name: "Virtual Desktop Audio".into(), ..desktop.clone() };
+        let mut env = AudioEnvironment { capture_devices: vec![desktop, vr], ..Default::default() };
+        let mut route = MicRouteBackup {
+            cable_id: "cable".into(),
+            previous: [Some("custom".into()), Some("vd".into()), Some("vd".into())],
+        };
+        let initial = [Some("desk".into()), Some("removed".into()), Some("desk".into())];
+        let backup = route.for_restore(&initial, &env);
+        assert_eq!(backup.previous, [Some("custom".into()), Some("vd".into()), Some("desk".into())]);
+        assert_eq!(route.previous[2].as_deref(), Some("vd"));
+        route.restrict_to(&[None, Some("pico".into()), Some("vd".into())]);
+        assert_eq!(route.previous, [None, None, Some("vd".into())]);
+        env.capture_devices.pop();
+        env.capture_devices.push(AudioEndpoint {
+            id: "other".into(), name: "Other default".into(), is_default: true, is_virtual_cable: false,
+        });
+        assert_eq!(env.auto_mic(Some("desk"), Some("vd")).unwrap().id, "desk");
+    }
 
     #[test]
     fn restoration_keeps_roles_the_user_changed() {

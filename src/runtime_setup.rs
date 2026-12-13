@@ -98,6 +98,7 @@ pub struct RuntimeSetupSnapshot {
     pub scan_dirs_visited: u64,
     pub scan_current_path: String,
     pub scan_skipped: bool,
+    pub reuse_details: Option<String>,
 }
 
 pub struct RuntimeManager {
@@ -140,7 +141,7 @@ impl RuntimeManager {
 
     /// Discovers existing local CUDA/ROCm PyTorch environments:
     /// 1. Checks common local directories (including `uv` directories).
-    /// 2. Falls back to full-disk scanning if nothing is found in common directories.
+    /// 2. Falls back to full-disk scanning unless a complete runtime was found.
     /// 3. Automatically completes lightweight audio dependencies when a reusable GPU PyTorch is found.
     /// 4. Stops at `SetupPhase::NeedsInstall` when no GPU PyTorch exists so the user can choose to install.
     pub fn start_discovery(
@@ -150,12 +151,27 @@ impl RuntimeManager {
         server: PathBuf,
         extra_roots: Vec<PathBuf>,
         use_china_mirrors: bool,
+        selected_python: Option<PathBuf>,
     ) {
         self.spawn_setup_worker(root.clone(), SetupPhase::CheckingLocal, move |state, cancel| {
             let _lock = lock_runtime_setup(cancel)?;
-            match probe_local_runtime(backend, &extra_roots, &server, state, cancel)? {
-                LocalRuntimeProbe::Ready(runtime) => Ok(WorkerOutcome::Ready(runtime)),
+            let probe = if let Some(path) = selected_python {
+                inspect_local_python(&path, &server, backend, state, cancel)?
+            } else {
+                probe_local_runtime(backend, &extra_roots, &server, state, cancel)?
+            };
+            if cancel.load(Ordering::SeqCst) {
+                return Err("Installation cancelled".into());
+            }
+            match probe {
+                LocalRuntimeProbe::Ready(runtime) => {
+                    activate_runtime(&runtime)?;
+                    Ok(WorkerOutcome::Ready(runtime))
+                }
                 LocalRuntimeProbe::ReusableTorch(candidate) => {
+                    if let Ok(mut snap) = state.lock() {
+                        snap.reuse_details = Some(format!("{} · {}", candidate.python.display(), candidate.missing.join(", ")));
+                    }
                     update_status(state, SetupPhase::Preparing);
                     run_reuse_pipeline(
                         &candidate,
@@ -899,6 +915,31 @@ fn disk_python_candidates<'a>(root: &'a Path, cancel: &'a AtomicBool) -> impl It
     disk_python_candidates_with_progress(root, cancel, |_| {})
 }
 
+fn best_runtime(
+    probes: impl IntoIterator<Item = LocalRuntimeProbe>,
+    cancel: &AtomicBool,
+) -> Result<LocalRuntimeProbe, String> {
+    let mut fallback: Option<ReusableLocalTorch> = None;
+    for probe in probes {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Installation cancelled".into());
+        }
+        match probe {
+            LocalRuntimeProbe::Ready(_) => return Ok(probe),
+            LocalRuntimeProbe::ReusableTorch(candidate) => {
+                if fallback.as_ref().is_none_or(|old| candidate.missing.len() < old.missing.len()) {
+                    fallback = Some(candidate);
+                }
+            }
+            LocalRuntimeProbe::NotFound => {}
+        }
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Installation cancelled".into());
+    }
+    Ok(fallback.map(LocalRuntimeProbe::ReusableTorch).unwrap_or(LocalRuntimeProbe::NotFound))
+}
+
 fn probe_local_runtime(
     backend: Option<RuntimeBackend>,
     extra_roots: &[PathBuf],
@@ -920,7 +961,6 @@ fn probe_local_runtime(
     }
 
     let mut seen = HashSet::new();
-    let mut reusable = None;
     let mut inspect = |python: PathBuf| -> Option<LocalRuntimeProbe> {
         if cancel.load(Ordering::Relaxed)
             || is_windows_store_stub(&python)
@@ -929,16 +969,7 @@ fn probe_local_runtime(
         {
             return None;
         }
-        match inspect_local_python(&python, server, backend, state, cancel) {
-            Ok(LocalRuntimeProbe::Ready(runtime)) => {
-                let _ = activate_runtime(&runtime);
-                Some(LocalRuntimeProbe::Ready(runtime))
-            }
-            Ok(LocalRuntimeProbe::ReusableTorch(candidate)) => {
-                Some(LocalRuntimeProbe::ReusableTorch(candidate))
-            }
-            _ => None,
-        }
+        inspect_local_python(&python, server, backend, state, cancel).ok()
     };
 
     // Stage 1: Common local directories (including uv, Conda, app/managed runtimes, system Pythons).
@@ -946,28 +977,11 @@ fn probe_local_runtime(
         .into_iter()
         .map(|runtime| runtime.python)
         .chain(discover_local_python_candidates(extra_roots, state, cancel));
-    for python in candidates {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        match inspect(python) {
-            Some(LocalRuntimeProbe::Ready(runtime)) => return Ok(LocalRuntimeProbe::Ready(runtime)),
-            Some(LocalRuntimeProbe::ReusableTorch(candidate)) => {
-                if reusable.is_none() {
-                    reusable = Some(candidate);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if cancel.load(Ordering::SeqCst) {
-        return Err("Installation cancelled".into());
-    }
-    // If common directories already provided a working GPU PyTorch build, auto-complete audio deps
-    // immediately instead of spending minutes scanning all disks.
-    if let Some(candidate) = reusable {
-        return Ok(LocalRuntimeProbe::ReusableTorch(candidate));
+    // Don't install dependencies into a partial environment when a complete
+    // runtime is available on a different drive. Fast-return only a ready one.
+    let common = best_runtime(candidates.filter_map(&mut inspect), cancel)?;
+    if matches!(common, LocalRuntimeProbe::Ready(_)) {
+        return Ok(common);
     }
 
     // Stage 2: Parallel multi-drive full-disk scan across local fixed drives.
@@ -994,8 +1008,7 @@ fn probe_local_runtime(
                 .unwrap_or_default();
         }
 
-        let mut found_probe: Option<LocalRuntimeProbe> = None;
-        std::thread::scope(|scope| {
+        let found_probe = std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel::<PathBuf>();
             let stop_ref = &stop_scan;
             let dirs_ref = &dirs_visited;
@@ -1040,39 +1053,27 @@ fn probe_local_runtime(
             }
             drop(tx);
 
-            while let Ok(python) = rx.recv() {
-                if cancel.load(Ordering::Relaxed) {
-                    stop_ref.store(true, Ordering::Relaxed);
-                    break;
-                }
+            let probes = rx.into_iter().take_while(|_| !cancel.load(Ordering::Relaxed)).filter_map(|python| {
                 if let Ok(mut snap) = state.lock() {
                     snap.scan_current_path = python.display().to_string();
                     snap.elapsed_secs = scan_started.elapsed().as_secs();
                 }
-                match inspect(python) {
-                    Some(probe @ (LocalRuntimeProbe::Ready(_) | LocalRuntimeProbe::ReusableTorch(_))) => {
-                        stop_ref.store(true, Ordering::Relaxed);
-                        found_probe = Some(probe);
-                        break;
-                    }
-                    _ => {}
-                }
-            }
+                inspect(python)
+            });
+            let result = best_runtime(std::iter::once(common).chain(probes), cancel);
+            stop_ref.store(true, Ordering::Relaxed);
+            result
         });
 
         if let Ok(mut snap) = state.lock() {
             snap.scan_dirs_visited = dirs_visited.load(Ordering::Relaxed);
             snap.elapsed_secs = scan_started.elapsed().as_secs();
         }
-        if let Some(probe) = found_probe {
-            return Ok(probe);
-        }
+        found_probe
     }
 
-    if cancel.load(Ordering::SeqCst) {
-        return Err("Installation cancelled".into());
-    }
-    Ok(LocalRuntimeProbe::NotFound)
+    #[cfg(not(windows))]
+    Ok(common)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2333,6 +2334,28 @@ fn run_install_pipeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_selection_prefers_complete_then_fewest_missing_and_honors_cancel() {
+        let cancel = AtomicBool::new(false);
+        let incomplete = |count| LocalRuntimeProbe::ReusableTorch(ReusableLocalTorch {
+            python: "python.exe".into(), site_packages: "site-packages".into(),
+            backend: RuntimeBackend::Rocm, torch_version: "2.11".into(),
+            missing: vec!["missing".into(); count],
+        });
+        let ready = LocalRuntimeProbe::Ready(VerifiedRuntime {
+            root: "runtime".into(), python: "complete.exe".into(), backend: None, summary: String::new(),
+        });
+        let probes = [incomplete(1), ready].into_iter().chain(std::iter::once_with(|| panic!("late probe")));
+        assert!(matches!(best_runtime(probes, &cancel), Ok(LocalRuntimeProbe::Ready(_))));
+        assert!(matches!(best_runtime([incomplete(3), incomplete(1)], &cancel),
+            Ok(LocalRuntimeProbe::ReusableTorch(c)) if c.missing.len() == 1));
+        let interrupted = std::iter::once(incomplete(2)).chain(std::iter::from_fn(|| {
+            cancel.store(true, Ordering::SeqCst);
+            None
+        }));
+        assert!(best_runtime(interrupted, &cancel).is_err());
+    }
 
     #[test]
     fn disk_search_finds_nested_python_and_skips_recycle_bin_windows_and_node_modules() {

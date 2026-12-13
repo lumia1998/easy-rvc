@@ -143,6 +143,35 @@ class ModelRateTests(unittest.TestCase):
                 self.assertLess(mid_err, 5e-4)
                 self.assertLess(edge_err, 2e-3)
 
+    def test_index_weight_stays_in_place_until_index_buffers_change(self):
+        from unittest.mock import Mock
+        from rvc.realtime.core import VoiceChanger
+        from rvc.realtime.pipeline import Realtime_Pipeline
+
+        pipe = object.__new__(Realtime_Pipeline)
+        pipe.device, pipe.dtype = "cpu", torch.float32
+        pipe.index = types.SimpleNamespace(load_attempted=True, load=Mock(), unload=Mock())
+        pipe._index_rate = 0.0
+        weight = pipe._index_weight = torch.zeros(1)
+        pipe.index_generation = 1
+        pipe._graph_cache = split = object()
+        vc = object.__new__(VoiceChanger)
+        vc.vc_model = types.SimpleNamespace(pipeline=pipe)
+        vc._unified_graph_cache = unified = object()
+        for rate in (0.1, 0.8, 0.55, 0.25):
+            vc.prepare_index(rate)
+            self.assertIs(pipe._index_weight, weight)
+            self.assertIs(pipe._graph_cache, split)
+            self.assertIs(vc._unified_graph_cache, unified)
+            self.assertEqual(pipe.index_generation, 1)
+            self.assertAlmostEqual(weight.item(), rate)
+        pipe.index.load.assert_not_called()
+        vc.prepare_index(0)
+        pipe.index.unload.assert_called_once()
+        self.assertEqual(pipe.index_generation, 2)
+        self.assertIsNone(pipe._graph_cache)
+        self.assertIsNone(vc._unified_graph_cache)
+
     def test_huggingface_url_candidates_honors_mirror_and_fallbacks(self):
         import os
         from rvc.lib.tools.http_download import huggingface_url_candidates

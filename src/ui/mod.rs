@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod app_view;
+mod audio_follow;
 pub mod appearance_view;
 pub mod chrome;
 pub mod close_dialog;

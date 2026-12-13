@@ -266,7 +266,7 @@ fn download_and_verify_installer(
     let tmp_path = updates_dir.join(format!("{safe_name}.downloading"));
 
     let ver = update.version.clone();
-    let dl_res = http_download_file(installer_url, current_version, &tmp_path, |got, total| {
+    let dl_res = http_download_file(installer_url, current_version, &tmp_path, u64::MAX, |got, total| {
         UpdateManager::set_status(
             slot,
             UpdateStatus::Downloading {
@@ -518,7 +518,7 @@ fn winhttp_stream<F>(
     extra_headers: &str,
     timeout_ms: i32,
     mut on_chunk: F,
-) -> Result<(), String>
+) -> Result<Option<u64>, String>
 where
     F: FnMut(&[u8], Option<u64>) -> Result<(), String>,
 {
@@ -661,8 +661,8 @@ where
             }
             on_chunk(&chunk_buf[..read as usize], total_bytes)?;
         }
+        Ok(total_bytes)
     }
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -805,28 +805,59 @@ pub(crate) fn http_get_text(url: &str, current_version: &str, max_bytes: usize) 
     String::from_utf8(buf).map_err(|_| "Invalid UTF-8 response.".to_string())
 }
 
+#[cfg(any(windows, test))]
+fn next_download_size(
+    downloaded: u64, chunk_len: usize, total: Option<u64>, max_bytes: u64,
+) -> Result<u64, String> {
+    let next = downloaded.checked_add(chunk_len as u64)
+        .ok_or("Response size overflow.")?;
+    if total.is_some_and(|size| size > max_bytes || next > size) || next > max_bytes {
+        return Err("Response exceeded maximum allowed size.".into());
+    }
+    Ok(next)
+}
+
+#[cfg(any(windows, test))]
+fn finish_download(
+    downloaded: u64,
+    total: Option<u64>,
+    last_report: u64,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<u64, String> {
+    if downloaded == 0 || total.is_some_and(|len| len != downloaded) {
+        return Err(format!("Incomplete download ({downloaded} bytes)."));
+    }
+    if last_report != downloaded {
+        on_progress(downloaded, total);
+    }
+    Ok(downloaded)
+}
+
 #[cfg(windows)]
 pub(crate) fn http_download_file<F>(
     url: &str,
     current_version: &str,
     dst: &Path,
+    max_bytes: u64,
     mut on_progress: F,
-) -> Result<(), String>
+) -> Result<u64, String>
 where
     F: FnMut(u64, Option<u64>),
 {
     let mut file = File::create(dst).map_err(|e| format!("Failed to create file: {e}"))?;
     let mut downloaded: u64 = 0;
     let mut last_report: u64 = 0;
-    winhttp_stream(
+    let total = winhttp_stream(
         url,
         current_version,
         "Accept: application/octet-stream\r\n",
         30000,
         |chunk, total| {
+            // Enforce the clip limit before writing, even without Content-Length.
+            let next = next_download_size(downloaded, chunk.len(), total, max_bytes)?;
             file.write_all(chunk)
-                .map_err(|e| format!("Failed to write installer: {e}"))?;
-            downloaded += chunk.len() as u64;
+                .map_err(|e| format!("Failed to write file: {e}"))?;
+            downloaded = next;
             if downloaded - last_report >= 65536 || total.is_some_and(|t| downloaded >= t) {
                 last_report = downloaded;
                 on_progress(downloaded, total);
@@ -835,8 +866,8 @@ where
         },
     )?;
     file.sync_all()
-        .map_err(|e| format!("Failed to flush installer: {e}"))?;
-    Ok(())
+        .map_err(|e| format!("Failed to flush file: {e}"))?;
+    finish_download(downloaded, total, last_report, on_progress)
 }
 
 #[cfg(not(windows))]
@@ -854,8 +885,9 @@ pub(crate) fn http_download_file<F>(
     _url: &str,
     _current_version: &str,
     _dst: &Path,
+    _max_bytes: u64,
     _on_progress: F,
-) -> Result<(), String>
+) -> Result<u64, String>
 where
     F: FnMut(u64, Option<u64>),
 {
@@ -1005,6 +1037,28 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_length_clip_is_bounded_before_write() {
+        assert_eq!(next_download_size(0, 480, None, 512), Ok(480));
+        assert_eq!(next_download_size(480, 32, None, 512), Ok(512));
+        assert!(next_download_size(480, 33, None, 512).is_err());
+        assert!(next_download_size(0, 1, Some(513), 512).is_err());
+        assert!(next_download_size(0, 4, Some(3), 512).is_err());
+        assert!(next_download_size(u64::MAX, 1, None, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn download_counts_small_chunked_files_and_rejects_incomplete_bodies() {
+        let mut progress = Vec::new();
+        let mut record = |n, total| progress.push((n, total));
+        assert_eq!(finish_download(12000, None, 0, &mut record), Ok(12000));
+        assert_eq!(finish_download(80000, None, 65536, &mut record), Ok(80000));
+        assert_eq!(finish_download(12000, Some(12000), 12000, &mut record), Ok(12000));
+        assert!(finish_download(0, None, 0, &mut record).is_err());
+        assert!(finish_download(70000, Some(96000), 65536, &mut record).is_err());
+        assert_eq!(progress, vec![(12000, None), (80000, None)]);
+    }
 
     #[test]
     fn semver_comparison_handles_tags_and_prereleases() {

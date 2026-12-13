@@ -20,11 +20,11 @@ pub(crate) struct PresetClip {
     pub url: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PresetDownloadReport {
     pub downloaded: usize,
     pub skipped: usize,
-    pub failed: usize,
+    pub failed: Vec<String>,
 }
 
 pub(crate) fn parse_preset_catalog(text: &str) -> Result<Vec<PresetClip>, String> {
@@ -62,24 +62,26 @@ pub(crate) fn preset_clip_filename(clip: &PresetClip) -> Option<String> {
 }
 
 /// Writes missing catalog clips into `dest_dir`. Existing files count as skipped.
-pub(crate) fn download_preset_sounds(dest_dir: &Path) -> Result<PresetDownloadReport, String> {
+pub(crate) fn download_preset_sounds(
+    dest_dir: &Path,
+    mut progress: impl FnMut(usize, usize),
+) -> Result<PresetDownloadReport, String> {
     fs::create_dir_all(dest_dir).map_err(|e| format!("Failed to create sound folder: {e}"))?;
     let catalog = http_get_text(PRESET_CATALOG_URL, env!("CARGO_PKG_VERSION"), CATALOG_MAX_BYTES)?;
     let clips = parse_preset_catalog(&catalog)?;
     let mut report = PresetDownloadReport {
         downloaded: 0,
         skipped: 0,
-        failed: 0,
+        failed: Vec::new(),
     };
-    for clip in &clips {
+    progress(0, clips.len());
+    for (index, clip) in clips.iter().enumerate() {
         match download_one(dest_dir, clip) {
             Ok(true) => report.downloaded += 1,
             Ok(false) => report.skipped += 1,
-            Err(_) => report.failed += 1,
+            Err(_) => report.failed.push(clip.name.clone()),
         }
-    }
-    if report.downloaded == 0 && report.skipped == 0 {
-        return Err("None of the preset clips could be downloaded.".into());
+        progress(index + 1, clips.len());
     }
     Ok(report)
 }
@@ -92,14 +94,9 @@ fn download_one(dest_dir: &Path, clip: &PresetClip) -> Result<bool, String> {
         return Ok(false);
     }
     let tmp_path = dest_dir.join(format!("{file_name}.downloading"));
-    let mut downloaded: u64 = 0;
-    let result = http_download_file(&clip.url, env!("CARGO_PKG_VERSION"), &tmp_path, |got, _| {
-        downloaded = got;
-    });
-    if let Err(err) = result {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
+    let downloaded = http_download_file(
+        &clip.url, env!("CARGO_PKG_VERSION"), &tmp_path, CLIP_MAX_BYTES, |_, _| {},
+    ).inspect_err(|_| { let _ = fs::remove_file(&tmp_path); })?;
     if downloaded == 0 || downloaded > CLIP_MAX_BYTES {
         let _ = fs::remove_file(&tmp_path);
         return Err("Downloaded clip was empty or too large.".into());

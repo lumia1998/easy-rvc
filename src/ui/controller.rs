@@ -120,7 +120,7 @@ impl EasyRvcApp {
         self.start_audio_pipeline_inner(enable_rvc, use_virtual_output, playback, cx)
     }
 
-    fn start_audio_pipeline_inner(
+    pub(super) fn start_audio_pipeline_inner(
         &mut self,
         enable_rvc: bool,
         use_virtual_output: bool,
@@ -165,12 +165,13 @@ impl EasyRvcApp {
             cx.notify();
             return false;
         }
+        let restarting_voice = enable_rvc && self.enabled;
         let preserve_mic_route = use_virtual_output
             && self.mic_route_active
             && self.config.mic_route_backup.is_some()
-            && playback.as_ref().is_some_and(|pb| {
+            && (restarting_voice || playback.as_ref().is_some_and(|pb| {
                 matches!(pb.source, SoundpadSource::App(_)) && pb.output == SoundpadOutput::Mic
-            });
+            }));
         // Restore any previously hijacked Windows default mic BEFORE probing endpoints so
         // auto-selection sees the user's real default physical microphone instead of Easy-RVC.
         if !preserve_mic_route {
@@ -180,6 +181,13 @@ impl EasyRvcApp {
                 cx.notify();
                 return false;
             }
+        }
+        if !enable_rvc {
+            self.mic_follow.reset_session();
+        } else if !restarting_voice {
+            // Keep the last desktop snapshot if a client takes over before
+            // the start probe. A model switch is not a new device session.
+            self.mic_follow.remember_desktop(&self.audio_env);
         }
         self.audio_env = inspect_audio_environment();
 
@@ -281,7 +289,8 @@ impl EasyRvcApp {
         let params = StartEngineParams {
             model_path,
             index_path,
-            input_device: chosen_mic.filter(|_| enable_rvc).map(|mic| mic.name),
+            input_device: chosen_mic.as_ref().filter(|_| enable_rvc).map(|mic| mic.name.clone()),
+            input_device_id: chosen_mic.as_ref().filter(|_| enable_rvc).map(|mic| mic.id.clone()),
             output_device: vb_render.map(|device| device.name),
             virtual_output: use_virtual_output,
             monitor_device: monitor_dev,
@@ -344,6 +353,9 @@ impl EasyRvcApp {
             soundpad_source: playback,
         });
         self.standalone_soundpad_mic = use_virtual_output;
+        if let Some(mic) = chosen_mic.filter(|_| enable_rvc) {
+            self.mic_follow.started(&mic, &self.audio_env, self.config.preferred_input_device.is_none());
+        }
         self.enabled = enable_rvc;
         self.preview_only = preview_only;
         self.bump_app_audio_generation();
@@ -764,6 +776,7 @@ impl EasyRvcApp {
     }
 
     pub fn cleanup_audio_and_restore_mic(&mut self) -> Result<(), String> {
+        self.mic_follow.reset_session();
         self.preview_only = false;
         self.pending_audio_start = None;
         self.pending_soundpad_cleanup = None;

@@ -196,7 +196,35 @@ LATENCY_PRESETS = {
 }
 
 
-def _find_device_by_name(sd, name: str | None, kind: str) -> int | None:
+def _wasapi_endpoint_id(sd, index: int) -> str | None:
+    """Read the MMDevice ID borrowed from PortAudio's current WASAPI enumeration."""
+    if sys.platform != "win32":
+        return None
+    import ctypes as ct
+
+    try:
+        device = ct.c_void_p()
+        lookup = ct.CDLL(sd._libname).PaWasapi_GetIMMDevice
+        lookup.argtypes = (ct.c_int, ct.POINTER(ct.c_void_p))
+        lookup.restype = ct.c_int
+        if lookup(index, ct.byref(device)) != 0 or not device.value:
+            return None
+        # IMMDevice::GetId is slot 5 after IUnknown, Activate and OpenPropertyStore.
+        # Only the returned LPWSTR is ours; PortAudio owns the IMMDevice.
+        table = ct.cast(device, ct.POINTER(ct.POINTER(ct.c_void_p))).contents
+        get_id = ct.WINFUNCTYPE(ct.c_long, ct.c_void_p, ct.POINTER(ct.c_void_p))(table[5])
+        result = ct.c_void_p()
+        if get_id(device, ct.byref(result)) != 0 or not result.value:
+            return None
+        try:
+            return ct.wstring_at(result)
+        finally:
+            ct.windll.ole32.CoTaskMemFree(result)
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
+def _find_device_by_name(sd, name: str | None, kind: str, endpoint_id: str | None = None) -> int | None:
     """Resolve a sounddevice index preferring WASAPI host API."""
     devices = sd.query_devices()
     hostapis = sd.query_hostapis()
@@ -222,13 +250,23 @@ def _find_device_by_name(sd, name: str | None, kind: str) -> int | None:
         ]
     candidates.sort(key=lambda pair: api_rank(pair[1]))
 
+    if kind == "input" and endpoint_id:
+        # PortAudio indices can change on every reinitialization. Never map a
+        # missing endpoint to a similarly named mic (even an exact duplicate).
+        return next((idx for idx, d in candidates if api_rank(d) == 0
+                     and _wasapi_endpoint_id(sd, idx) == endpoint_id), None)
+
     if name:
-        target = name.lower()
+        target = name.casefold()
+        exact = [(idx, api_rank(d)) for idx, d in candidates if d["name"].casefold() == target]
+        if kind == "input":
+            if not exact or (len(exact) > 1 and exact[0][1] == exact[1][1]):
+                return None
+            return exact[0][0]
+        if exact:
+            return exact[0][0]
         for idx, d in candidates:
-            if d["name"].lower() == target:
-                return idx
-        for idx, d in candidates:
-            if target in d["name"].lower() or d["name"].lower() in target:
+            if target in d["name"].casefold() or d["name"].casefold() in target:
                 return idx
 
     # Default fallback:
@@ -365,6 +403,28 @@ def _read_model_vram_mb() -> float:
 _MODEL_LOCK = threading.Lock()
 
 
+def _release_gpu_memory():
+    """Called under _MODEL_LOCK only after the last model has finished using BLAS."""
+    pipeline = sys.modules.get("rvc.realtime.pipeline")
+    if pipeline is not None:
+        pipeline.clear_runtime_caches()
+    torch = sys.modules.get("torch")
+    if torch is None or not torch.cuda.is_initialized():
+        return
+    gc.collect()
+    # ROCm and CUDA may retain BLAS scratch buffers per stream even after empty_cache.
+    # Older PyTorch builds do not expose the optional workspace cleanup hook.
+    try:
+        torch.cuda.synchronize()
+        clear = getattr(torch._C, "_cuda_clearCublasWorkspaces", None)
+        if callable(clear):
+            clear()
+    except Exception as error:
+        log(f"BLAS workspace cleanup skipped: {error}")
+    with suppress(Exception):
+        torch.cuda.empty_cache()
+
+
 class _StreamResampler:
     """Stateful streaming resampler backed by soxr.ResampleStream with fallback."""
 
@@ -466,6 +526,7 @@ class VoiceWorker:
         self._mon_resampler = _StreamResampler(TARGET_SR, self.monitor_rate, engine._resample)
         self._in_residual = np.empty(0, dtype=np.float32)
         self.last_metrics = 0.0
+        self._inactive_since = {}
         self.vram_mb = 0.0
         self.thread = threading.Thread(target=self.run, daemon=True, name="easy-rvc-voice")
 
@@ -505,8 +566,12 @@ class VoiceWorker:
             if not acquired:
                 return
             try:
-                if self.stopped.is_set():
-                    return
+                # Only a live successor actually taking the model lock may
+                # supersede delayed cleanup. A soundboard never owns this lock.
+                with self.engine._state_lock:
+                    if self.stopped.is_set() or self.engine._voice_worker is not self:
+                        return
+                    self.engine._cleanup_ticket = None
                 try:
                     self.run_model()
                 except InterruptedError:
@@ -760,17 +825,55 @@ class VoiceWorker:
         except Exception:
             return False
 
+    def _lost_device(self, now):
+        engine = self.engine
+        # Keep optional monitoring independent from the live virtual output. A VAD
+        # pause still produces callbacks, so never use signal level as a heartbeat.
+        for kind, stream in (("input", engine._in_stream), ("output", engine._out_stream),
+                             ("monitor", engine._mon_stream)):
+            last = engine._last_callback.get(kind)
+            if last is None:
+                continue
+            if not self._is_stream_active(stream):
+                if now - self._inactive_since.setdefault(kind, now) >= 0.35:
+                    return kind
+            else:
+                self._inactive_since.pop(kind, None)
+                if now - last > max(1.5, self.block_size * 4 / TARGET_SR):
+                    return kind
+        return None
+
+    def watch_streams(self):
+        # Loading, warm-up and inference can all block the metrics loop.
+        # Hold the session lock while querying PortAudio so stop cannot close
+        # the native stream underneath an active-property read.
+        while not self.stopped.wait(0.1):
+            with self.engine._state_lock:
+                if self.engine._voice_worker is not self or not self.engine.running:
+                    return
+                lost = self._lost_device(time.monotonic())
+            if lost:
+                self.engine.device_lost(self, lost)
+                return
+
     def emit_metrics(self, rms_db, gated, perf_ms):
         now = time.monotonic()
         if now - self.last_metrics < 0.05:
             return
         self.last_metrics = now
         engine = self.engine
+        if self.stopped.is_set():
+            return
         playback_id, path = engine.soundpad.playback_state()
         if path is not None:
-            if not self._is_stream_active(engine._mon_stream):
+            with engine._state_lock:
+                if self.stopped.is_set() or engine._voice_worker is not self:
+                    return
+                monitor_dead = not self._is_stream_active(engine._mon_stream)
+                output_dead = engine._out_stream is not None and not self._is_stream_active(engine._out_stream)
+            if monitor_dead:
                 engine.soundpad.finish_track(monitor=True, playback_id=playback_id)
-            if engine._out_stream is not None and not self._is_stream_active(engine._out_stream):
+            if output_dead:
                 engine.soundpad.finish_track(monitor=False, playback_id=playback_id)
             playback_id, path = engine.soundpad.playback_state()
         engine.worker_event(self, {
@@ -785,6 +888,8 @@ class RealtimeAudioEngine:
         self.soundpad = SoundpadPlayer()
         self._state_lock = threading.Lock()
         self._request_id = None
+        self._last_callback = {}
+        self._cleanup_ticket = None
         self.running = False
         self.voice_enabled = True
         self.monitor_enabled = False
@@ -823,6 +928,17 @@ class RealtimeAudioEngine:
     def stream_event(self, event):
         emit({**event, "request_id": self._request_id})
 
+    def device_lost(self, worker, kind):
+        # The controller owns teardown/restart. Never join the worker on itself.
+        with self._state_lock:
+            if not self.running or self._voice_worker is not worker:
+                return
+            self.running = False
+            worker.stopped.set()
+            self._out_buf.clear()
+            self._mon_buf.clear()
+            self.stream_event({"type": "device_lost", "device": kind, "running": False})
+
     def _resample(self, data: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
         if src_sr == dst_sr or data.size == 0:
             return data
@@ -839,8 +955,10 @@ class RealtimeAudioEngine:
         return np.interp(x_new, x_old, data).astype(np.float32)
 
     def start(self, cfg: dict) -> None:
-        # Keep shared HuBERT/F0 caches warm across rapid model/preset switches.
-        self.stop(emit_state=False, release_cache=False)
+        # A soundboard does not need the previous model's GPU caches. If a
+        # previous stop already scheduled cleanup, preserve that ticket.
+        release = bool(self.model_path and not cfg.get("model_path") and self._cleanup_ticket is None)
+        self.stop(emit_state=False, release_cache=release)
         self._request_id = cfg.get("request_id")
         if cfg.get("model_path"):
             self.stream_event({"type": "model_progress", "stage": "preparing"})
@@ -882,7 +1000,7 @@ class RealtimeAudioEngine:
         self._block_frame = max(4800, (int(TARGET_SR * block_sec) // 480) * 480)
 
         input_idx = (
-            _find_device_by_name(sd, cfg.get("input_device"), "input")
+            _find_device_by_name(sd, cfg.get("input_device"), "input", cfg.get("input_device_id"))
             if self.voice_enabled else None
         )
         virtual_output = bool(cfg.get("virtual_output", True))
@@ -945,6 +1063,17 @@ class RealtimeAudioEngine:
             if self._input_sr == TARGET_SR
             else max(256, round(self._input_sr * 0.02))
         )
+        # Ignore callbacks left in flight by a previous PortAudio stream.
+        session = self._last_callback = {}
+
+        def guarded(callback, output=False):
+            def on_audio(data, frames, timing, status):
+                if self._last_callback is session:
+                    callback(data, frames, timing, status)
+                elif output:
+                    data.fill(0)
+            return on_audio
+
         if in_info is not None:
             in_block = self._input_block
             self._in_stream = sd.InputStream(
@@ -954,7 +1083,7 @@ class RealtimeAudioEngine:
                 blocksize=in_block,
                 dtype="float32",
                 latency="low",
-                callback=self._on_input,
+                callback=guarded(self._on_input),
             )
         if out_info is not None:
             self._out_stream = sd.OutputStream(
@@ -964,7 +1093,7 @@ class RealtimeAudioEngine:
                 blocksize=0,
                 dtype="float32",
                 latency="low",
-                callback=self._on_output,
+                callback=guarded(self._on_output, output=True),
             )
         if self._out_stream is not None:
             self._out_stream.start()
@@ -980,7 +1109,7 @@ class RealtimeAudioEngine:
                     blocksize=0,
                     dtype="float32",
                     latency="low",
-                    callback=self._on_monitor,
+                    callback=guarded(self._on_monitor, output=True),
                 )
                 self._mon_stream.start()
             except Exception as error:
@@ -995,6 +1124,10 @@ class RealtimeAudioEngine:
             self.stop(emit_state=False)
             raise RuntimeError("未找到可用的本地播放设备，请检查耳机或扬声器。")
 
+        now = time.monotonic()
+        if self._in_stream is not None:
+            self._last_callback["input"] = now
+        self._last_callback["output" if self._out_stream is not None else "monitor"] = now
         worker = VoiceWorker(self, model_options, import_error)
         with self._state_lock:
             self._voice_worker = worker
@@ -1011,9 +1144,11 @@ class RealtimeAudioEngine:
                 "message": "正在加载变声模型..." if model_options else "音频引擎已启动",
             }
         )
+        threading.Thread(target=worker.watch_streams, daemon=True, name="easy-rvc-watch").start()
         worker.thread.start()
 
     def _on_input(self, indata, frames, time_info, status):
+        self._last_callback["input"] = time.monotonic()
         worker = self._voice_worker
         if self.running and worker is not None:
             worker.submit(indata, getattr(status, "input_overflow", False))
@@ -1033,9 +1168,12 @@ class RealtimeAudioEngine:
             np.clip(outdata, -1.0, 1.0, out=outdata)
 
     def _on_output(self, outdata, frames, time_info, status):
+        self._last_callback["output"] = time.monotonic()
         self._render(outdata, monitor=False)
 
     def _on_monitor(self, outdata, frames, time_info, status):
+        if "monitor" in self._last_callback:
+            self._last_callback["monitor"] = time.monotonic()
         self._render(outdata, monitor=True)
 
     def play_sfx(
@@ -1110,10 +1248,16 @@ class RealtimeAudioEngine:
 
     def stop(self, request_id=None, *, emit_state=True, release_cache: bool = True) -> None:
         with self._state_lock:
+            if release_cache:
+                self._cleanup_ticket = None
+                self.model_path = self.index_path = ""
             if request_id is not None:
                 self._request_id = request_id
             self.running = False
             worker, self._voice_worker = self._voice_worker, None
+            self._last_callback = {}
+            if worker is not None:
+                worker.stopped.set()
         for stream_attr in ("_in_stream", "_out_stream", "_mon_stream"):
             stream = getattr(self, stream_attr, None)
             if stream is not None:
@@ -1127,16 +1271,17 @@ class RealtimeAudioEngine:
         self.soundpad.stop()
         self._out_buf.clear()
         self._mon_buf.clear()
-        if release_cache:
-            pipeline_mod = sys.modules.get("rvc.realtime.pipeline")
-            if pipeline_mod is not None and hasattr(pipeline_mod, "clear_runtime_caches"):
-                with suppress(Exception):
-                    pipeline_mod.clear_runtime_caches()
-            torch_mod = sys.modules.get("torch")
-            if torch_mod is not None:
-                with suppress(Exception):
-                    gc.collect()
-                    torch_mod.cuda.empty_cache()
+        deferred = False
+        if release_cache and _MODEL_LOCK.acquire(blocking=False):
+            try:
+                _release_gpu_memory()
+            finally:
+                _MODEL_LOCK.release()
+        elif release_cache:
+            # A cancelled load can outlive the short join timeout. Do not clear
+            # workspaces during inference or delay the audio stop acknowledgement.
+            deferred = True
+            self._cleanup_ticket = object()
         if emit_state:
             self.stream_event(
                 {
@@ -1144,10 +1289,26 @@ class RealtimeAudioEngine:
                     "running": False,
                     "rvc_ready": False,
                     "stopped_ack": request_id is not None,
-                    "model_vram_mb": 0.0,
+                    "model_vram_mb": _read_model_vram_mb(),
                     "message": "音频引擎已停止",
                 }
             )
+        if deferred:
+            threading.Thread(
+                target=self._finish_cleanup, args=(self._cleanup_ticket, emit_state),
+                name="easy-rvc-gpu-cleanup", daemon=True,
+            ).start()
+
+    def _finish_cleanup(self, ticket, emit_state):
+        with _MODEL_LOCK:
+            if self._cleanup_ticket is not ticket:
+                return
+            _release_gpu_memory()
+            with self._state_lock:
+                if self._cleanup_ticket is ticket:
+                    self._cleanup_ticket = None
+                    if emit_state and not self.running:
+                        self.stream_event({"type": "metrics", "model_vram_mb": _read_model_vram_mb()})
 
 
 def detect_hardware() -> dict:
@@ -1246,7 +1407,7 @@ def main() -> None:
                     })
             elif cmd == "stop_sfx":
                 engine.soundpad.stop(fade=True)
-                emit({"type": "sfx_stopped"})
+                engine.stream_event({"type": "sfx_stopped", "sfx_playback_id": msg.get("sfx_playback_id")})
             elif cmd == "quit":
                 break
             else:

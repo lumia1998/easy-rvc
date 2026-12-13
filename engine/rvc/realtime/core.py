@@ -9,7 +9,7 @@ import torch
 import torch.nn.functional as F
 import torchaudio.transforms as tat
 
-from rvc.realtime.pipeline import create_pipeline
+from rvc.realtime.pipeline import create_pipeline, graph_warmup_stream
 from rvc.realtime.utils.torch import circular_write
 
 SAMPLE_RATE = 16000
@@ -446,7 +446,7 @@ class VoiceChanger:
             original_stream = torch.cuda.current_stream(self.device)
             warmup_stream = None
             try:
-                warmup_stream = torch.cuda.Stream(device=self.device)
+                warmup_stream = graph_warmup_stream(self.device)
                 warmup_stream.wait_stream(original_stream)
                 with torch.cuda.stream(warmup_stream):
                     for _ in range(2):
@@ -557,7 +557,7 @@ class VoiceChanger:
             rt.pitchf_buffer.data_ptr(),
             self.sola_buffer.data_ptr(),
             block_size,
-            index_rate,
+            pipe.index_generation,
             protect,
             volume_envelope,
             id(pipe.vc.net_g),
@@ -577,7 +577,7 @@ class VoiceChanger:
             original_stream = torch.cuda.current_stream(self.device)
             warmup_stream = None
             try:
-                warmup_stream = torch.cuda.Stream(device=self.device)
+                warmup_stream = graph_warmup_stream(self.device)
                 warmup_stream.wait_stream(original_stream)
                 with torch.cuda.stream(warmup_stream):
                     for _ in range(2):
@@ -720,7 +720,11 @@ class VoiceChanger:
             self.vc_model.pipeline.close()
 
     def prepare_index(self, rate):
-        self.vc_model.pipeline.prepare_index(rate)
+        pipe = self.vc_model.pipeline
+        generation = pipe.index_generation
+        pipe.prepare_index(rate)
+        if generation != pipe.index_generation:
+            self._unified_graph_cache = None
 
     def warmup(self, progress_cb=None, cancel_event=None, **kwargs):
         """Warm the full inference path before accepting microphone blocks."""

@@ -118,27 +118,17 @@ impl EasyRvcApp {
     }
 
     pub fn effective_input_mic(&self) -> Option<&AudioEndpoint> {
-        self.config
-            .preferred_input_device
-            .as_deref()
-            .and_then(|name| {
-                self.audio_env
-                    .capture_devices
-                    .iter()
-                    .find(|d| d.name == name && !d.is_virtual_cable)
-            })
-            .or_else(|| self.audio_env.default_physical_mic())
+        self.mic_follow.selected(&self.audio_env, self.config.preferred_input_device.as_deref())
     }
 
     pub fn select_input_microphone(&mut self, device: Option<String>, cx: &mut Context<Self>) {
-        let s = self.strings();
+        if self.config.preferred_input_device == device {
+            return;
+        }
         self.config.preferred_input_device = device;
         self.config.save();
         if self.enabled {
-            self.banner_notice = Some(BannerNotice::info(s.t(
-                "麦克风将在下次开启变声时切换。",
-                "The new microphone will be used the next time you start voice changing.",
-            )));
+            self.mic_follow.request_refresh();
         } else if self.mic_tester.is_active() {
             // Only restart mic test if the user explicitly started testing beforehand.
             self.mic_tester.stop();
@@ -908,15 +898,26 @@ impl EasyRvcApp {
         cx.notify();
     }
 
+    pub(super) fn preset_download_label(&self) -> String {
+        let (done, total) = self.preset_progress;
+        if total == 0 {
+            self.strings().t("下载中", "Downloading").into()
+        } else {
+            format!("{done}/{total}")
+        }
+    }
+
     pub fn download_preset_sounds(&mut self, cx: &mut Context<Self>) {
-        if self.preset_sounds_downloading {
+        if self.preset_download.is_some() {
             return;
         }
         let dest = PathBuf::from(&self.config.soundpad_dir);
         if dest.as_os_str().is_empty() {
             return;
         }
-        self.preset_sounds_downloading = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.preset_download = Some(rx);
+        self.preset_progress = (0, 0);
         let s = self.strings();
         self.banner_notice = Some(BannerNotice::info(s.t(
             "正在下载默认音效…",
@@ -926,13 +927,20 @@ impl EasyRvcApp {
         cx.spawn(async move |weak_view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { download_preset_sounds(&dest) })
+                .spawn(async move {
+                    download_preset_sounds(&dest, |done, total| { let _ = tx.send((done, total)); })
+                })
                 .await;
             let _ = weak_view.update(cx, |this, cx| {
-                this.preset_sounds_downloading = false;
+                this.preset_download = None;
                 let s = this.strings();
                 this.banner_notice = Some(match result {
-                    Ok(report) => BannerNotice::info(preset_download_notice(s, report)),
+                    Ok(report) if report.failed.is_empty() => BannerNotice::info(preset_download_notice(s, report)),
+                    Ok(report) => {
+                        let names = report.failed.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                        let retry = s.t("再次点击默认音效可补下载。", "Click Default Sounds again to retry.");
+                        BannerNotice::error(format!("{} ({names}) · {retry}", preset_download_notice(s, report)))
+                    }
                     Err(error) => BannerNotice::error(format!(
                         "{} {error}",
                         s.t("默认音效下载失败。", "Could not download the default sounds.")
@@ -1043,9 +1051,46 @@ impl EasyRvcApp {
     }
 
     pub fn rescan_runtime(&mut self, cx: &mut Context<Self>) {
-        if self.runtime_ready || self.runtime_setup.phase.is_busy() {
+        self.probe_runtime(None, cx);
+    }
+
+    pub(super) fn can_pick_runtime_python(&self) -> bool {
+        !self.folder_picker_open && !self.runtime_setup.phase.is_busy()
+            && !self.enabled && !self.telemetry.running
+            && self.pending_audio_start.is_none() && self.pending_soundpad_cleanup.is_none()
+            && !self.mic_route_active && self.pending_hide_vbcable_stop_id.is_none()
+    }
+
+    pub fn pick_runtime_python(&mut self, cx: &mut Context<Self>) {
+        if !self.can_pick_runtime_python() {
             return;
         }
+        let title = self.strings().t("选择已有的 python.exe", "Select an existing python.exe");
+        self.folder_picker_open = true;
+        cx.spawn(async move |view, cx| {
+            let file = rfd::AsyncFileDialog::new()
+                .set_title(title)
+                .add_filter("Python", &["exe"])
+                .pick_file().await;
+            let _ = view.update(cx, |this, cx| {
+                this.folder_picker_open = false;
+                if let Some(file) = file {
+                    this.probe_runtime(Some(file.path().to_path_buf()), cx);
+                }
+            });
+        }).detach();
+    }
+
+    fn probe_runtime(&mut self, python: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.runtime_setup.phase.is_busy()
+            || (python.is_some() && !self.can_pick_runtime_python())
+            || (python.is_none() && self.runtime_ready)
+        {
+            return;
+        }
+        // Keep the last verified interpreter until the selected replacement
+        // passes verification. Don't launch a stream midway through a swap.
+        self.runtime_ready = false;
         self.audio_env = inspect_audio_environment();
         self.runtime_free_gib = available_gib(&self.runtime_root);
         self.runtime_manager.start_discovery(
@@ -1054,6 +1099,7 @@ impl EasyRvcApp {
             EngineBridge::resolve_server_script(),
             self.collect_runtime_probe_roots(),
             self.config.download_mirror.use_china_mirrors(),
+            python,
         );
         self.runtime_setup = self.runtime_manager.snapshot();
         cx.notify();
@@ -1383,17 +1429,17 @@ fn preset_download_notice(s: crate::i18n::Strings, report: PresetDownloadReport)
     if s.is_zh() {
         format!(
             "默认音效：新下载 {} 个，已存在 {} 个，失败 {} 个",
-            report.downloaded, report.skipped, report.failed
+            report.downloaded, report.skipped, report.failed.len()
         )
     } else if s.is_ja() {
         format!(
             "既定効果音：新規 {} 件、既存 {} 件、失敗 {} 件",
-            report.downloaded, report.skipped, report.failed
+            report.downloaded, report.skipped, report.failed.len()
         )
     } else {
         format!(
             "Default sounds: {} downloaded, {} already present, {} failed",
-            report.downloaded, report.skipped, report.failed
+            report.downloaded, report.skipped, report.failed.len()
         )
     }
 }

@@ -39,6 +39,167 @@ class _ActiveStream:
 
 
 class RealtimeAudioTests(unittest.TestCase):
+    @staticmethod
+    def fake_sd():
+        devices = [
+            dict(name="USB Mic", hostapi=0, max_input_channels=1,
+                 max_output_channels=0, default_samplerate=48000),
+            dict(name="CABLE Input", hostapi=0, max_input_channels=0,
+                 max_output_channels=2, default_samplerate=48000),
+            dict(name="Speakers", hostapi=0, max_input_channels=0,
+                 max_output_channels=2, default_samplerate=48000),
+        ]
+
+        def open_stream(**kwargs):
+            stream = _ActiveStream()
+            stream.callback = kwargs["callback"]
+            return stream
+
+        return types.SimpleNamespace(
+            _terminate=lambda: None, _initialize=lambda: None,
+            query_hostapis=lambda: [{"name": "Windows WASAPI"}],
+            query_devices=lambda idx=None: devices if idx is None else devices[idx],
+            InputStream=open_stream, OutputStream=open_stream,
+        )
+
+    def test_input_id_beats_label_and_missing_or_ambiguous_mic_fails_closed(self):
+        sd = self.fake_sd()
+        find = server._find_device_by_name
+        self.assertIsNone(find(sd, "USB Mic 2", "input"))
+        self.assertIsNone(find(sd, "USB", "input"))
+        self.assertEqual(find(sd, "USB Mic", "input"), 0)
+        sd.query_devices().append(dict(sd.query_devices(0)))
+        self.assertIsNone(find(sd, "USB Mic", "input"))
+        with patch.object(server, "_wasapi_endpoint_id", side_effect=lambda sd, idx: f"id-{idx}"):
+            self.assertEqual(find(sd, "old label", "input", "id-3"), 3)
+            self.assertIsNone(find(sd, "USB Mic", "input", "id-4"))
+
+    def test_watchdog_during_warmup_and_reconnect_rejects_old_callbacks(self):
+        engine = server.RealtimeAudioEngine()
+        emitted = []
+        warming, lost = threading.Event(), threading.Event()
+
+        def blocked_warmup(worker):
+            warming.set()
+            worker.stopped.wait(3)
+
+        def record(event):
+            emitted.append(event)
+            if event["type"] == "device_lost":
+                lost.set()
+
+        with (
+            patch.dict(sys.modules, {"sounddevice": self.fake_sd()}),
+            patch.object(server, "emit", side_effect=record),
+            patch.object(server, "_ensure_ml_imports"),
+            patch.object(server.VoiceWorker, "run_model", blocked_warmup),
+        ):
+            try:
+                engine.start({"request_id": 31, "model_path": __file__})
+                self.assertTrue(warming.wait(2))
+                old = engine._voice_worker
+                stale_in, stale_out = engine._in_stream, engine._out_stream
+                # A live PortAudio stream can stop delivering callbacks entirely.
+                engine._last_callback["input"] -= 10
+                self.assertTrue(lost.wait(2))
+                self.assertTrue(old.stopped.is_set())
+                self.assertFalse(engine.running)
+                self.assertEqual([e["request_id"] for e in emitted if e["type"] == "device_lost"], [31])
+                self.assertFalse(any(e.get("stopped_ack") for e in emitted))
+                engine.start({"request_id": 32})
+                self.assertTrue(stale_in.closed and stale_out.closed)
+                before = dict(engine._last_callback)
+                block = np.ones((64, 2), dtype=np.float32)
+                stale_in.callback(block, 64, None, None)
+                stale_out.callback(block, 64, None, None)
+                self.assertFalse(block.any())
+                self.assertEqual(engine._last_callback, before)
+                engine.device_lost(old, "output")
+                self.assertTrue(engine.running)
+                lost.clear()
+                engine._out_stream.active = False
+                self.assertTrue(lost.wait(2))
+                self.assertEqual([e["device"] for e in emitted if e["type"] == "device_lost"],
+                                 ["input", "output"])
+            finally:
+                engine.stop(33)
+        self.assertEqual([e["request_id"] for e in emitted if e.get("stopped_ack")], [33])
+
+    def test_short_dropout_recovers_and_optional_monitor_does_not_kill_output(self):
+        engine = server.RealtimeAudioEngine()
+        worker = server.VoiceWorker(engine, None)
+        engine._in_stream, engine._out_stream = _ActiveStream(), _ActiveStream()
+        engine._mon_stream = _ActiveStream(False)
+        engine._last_callback = {"input": 10., "output": 10.}
+        engine._in_stream.active = False
+        self.assertIsNone(worker._lost_device(10.))
+        self.assertIsNone(worker._lost_device(10.2))
+        engine._in_stream.active = True
+        self.assertIsNone(worker._lost_device(10.5))
+        engine._in_stream.active = False
+        self.assertIsNone(worker._lost_device(10.6))
+        self.assertEqual(worker._lost_device(11.), "input")
+        engine._last_callback = {"monitor": 11.}
+        self.assertIsNone(worker._lost_device(11.))
+        self.assertEqual(worker._lost_device(11.5), "monitor")
+
+    def test_stopped_load_cleanup_survives_immediate_sfx_start(self):
+        engine = server.RealtimeAudioEngine()
+        engine.model_path = "cancelled-load.pth"
+        events, released = [], threading.Event()
+        with (
+            patch.dict(sys.modules, {"sounddevice": self.fake_sd()}),
+            patch.object(server, "emit", side_effect=events.append),
+            patch.object(server, "_release_gpu_memory", side_effect=released.set) as cleanup,
+        ):
+            try:
+                # Simulate the old worker still owning the GPU after stop's short join.
+                with server._MODEL_LOCK:
+                    engine.stop(41)
+                    ticket = engine._cleanup_ticket
+                    self.assertIsNotNone(ticket)
+                    engine.start({"request_id": 42, "voice_enabled": False})
+                    self.assertIs(engine._cleanup_ticket, ticket)
+                    self.assertFalse(released.is_set())
+                self.assertTrue(released.wait(2))
+                with server._MODEL_LOCK:
+                    self.assertIsNone(engine._cleanup_ticket)
+                self.assertTrue(engine.running)
+                cleanup.assert_called_once()
+                self.assertEqual([e["request_id"] for e in events if e.get("stopped_ack")], [41])
+            finally:
+                engine.stop(emit_state=False, release_cache=False)
+
+    def test_superseded_cleanup_cannot_clear_successor_model(self):
+        engine = server.RealtimeAudioEngine()
+        old = engine._cleanup_ticket = object()
+        worker = engine._voice_worker = server.VoiceWorker(engine, {"model_path": "new"})
+        engine.running = True
+        with (
+            patch.object(server, "_release_gpu_memory") as release,
+            patch.object(worker, "run_model", side_effect=worker.stopped.set),
+            patch.object(worker, "process_inputs"),
+        ):
+            worker.run()
+            self.assertIsNone(engine._cleanup_ticket)
+            engine._finish_cleanup(old, True)
+            release.assert_not_called()
+
+    def test_stop_sfx_event_has_stream_and_playback_ids(self):
+        events = []
+        commands = [
+            {"cmd": "start", "request_id": 51, "voice_enabled": False},
+            {"cmd": "stop_sfx", "sfx_playback_id": 57}, {"cmd": "quit"},
+        ]
+        with (
+            patch.dict(sys.modules, {"sounddevice": self.fake_sd()}),
+            patch.object(server, "emit", side_effect=events.append),
+            patch.object(server.sys, "stdin", io.StringIO("\n".join(map(json.dumps, commands)))),
+        ):
+            server.main()
+        stopped = [e for e in events if e["type"] == "sfx_stopped"]
+        self.assertEqual(stopped, [{"type": "sfx_stopped", "request_id": 51, "sfx_playback_id": 57}])
+
     def test_application_audio_mixes_in_stereo_without_local_monitor(self):
         class Source:
             active = True

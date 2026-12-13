@@ -164,6 +164,7 @@ pub(crate) fn ja_lookup(en: &'static str) -> &'static str {
             "仮想マイク（CABLE Output）が見つかりません。VB-CABLE の状態を確認してください。"
         }
         "No physical microphone found." => "物理マイクが見つかりません。接続を確認してください。",
+        "Audio device disconnected. Check the connection or select a microphone." => "音声デバイスが切断されました。接続を確認するか、マイクを選び直してください。",
         "Sending clips to the virtual microphone requires GPU runtime setup. Switch to Speakers Only for local preview." => {
             "仮想マイクへの送信には GPU ランタイムが必要です。ローカル試聴のみの場合は「スピーカーのみ」へ切り替えてください。"
         }
@@ -453,6 +454,9 @@ pub(crate) fn ja_lookup(en: &'static str) -> &'static str {
         "Folder" => "フォルダ",
         "Default Sounds" => "既定効果音",
         "Downloading" => "ダウンロード中",
+        "Select an existing python.exe" => "既存の python.exe を選択",
+        "Reused Python and missing packages" => "再利用する Python と不足パッケージ",
+        "Click Default Sounds again to retry." => "既定効果音をもう一度押して再試行してください。",
         "Downloading default sound effects…" => "既定効果音をダウンロードしています…",
         "Could not download the default sounds." => "既定効果音をダウンロードできませんでした。",
         "Get Default Sounds" => "既定効果音を取得",
