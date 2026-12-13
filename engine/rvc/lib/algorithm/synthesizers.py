@@ -154,6 +154,14 @@ class Synthesizer(torch.nn.Module):
         latent, nsff0, g, x_mask, z, z_p, m_p, logs_p = self.infer_latent(
             phone, phone_lengths, pitch, nsff0, sid, rate, skip_head, unpadded=unpadded
         )
+        # Support FP16 enc_p/flow feeding an FP32 vocoder decoder (eliminates FP16
+        # high-frequency quantization hiss while keeping graph capture static).
+        dec_anchor = getattr(self.dec, "conv_post", self.dec)
+        dec_param = next(dec_anchor.parameters(), None)
+        if dec_param is not None and dec_param.dtype != latent.dtype and not decoder_fp16:
+            latent = latent.to(dtype=dec_param.dtype)
+            if g is not None:
+                g = g.to(dtype=dec_param.dtype)
         with torch.autocast(
             device_type=z.device.type,
             dtype=torch.float16,

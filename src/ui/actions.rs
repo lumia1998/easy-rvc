@@ -3,7 +3,7 @@ use crate::engine_bridge::{EngineBridge, ModelLoadState};
 use crate::i18n::LanguageSetting;
 use crate::model_import::import_paths_into_models_dir;
 use crate::runtime_setup::{available_gib, normalize_runtime_root, SetupPhase};
-use crate::update_check::{ReleaseUpdate, UpdateStatus, launch_installer};
+use crate::update_check::{ReleaseUpdate, UpdateErrorStage, UpdateStatus, launch_installer};
 use crate::preset_sounds::{PresetDownloadReport, download_preset_sounds};
 use crate::scanner::{VoiceModel, scan_models, scan_sounds};
 use crate::ui::app_view::{
@@ -418,6 +418,12 @@ impl EasyRvcApp {
         cx.notify();
     }
 
+    pub fn dismiss_update_notice(&mut self, cx: &mut Context<Self>) {
+        self.update_manager.dismiss_notice();
+        self.update_status = self.update_manager.snapshot();
+        cx.notify();
+    }
+
     pub fn start_update_download(&mut self, update: ReleaseUpdate, cx: &mut Context<Self>) {
         self.update_manager
             .start_download(update, env!("CARGO_PKG_VERSION"));
@@ -437,6 +443,7 @@ impl EasyRvcApp {
             }
             Err(err) => {
                 self.update_status = UpdateStatus::Error {
+                    stage: UpdateErrorStage::Update,
                     message: err,
                     fallback_url: "https://github.com/lumia1998/easy-rvc/releases".into(),
                 };

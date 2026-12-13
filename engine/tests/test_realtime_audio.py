@@ -1386,6 +1386,37 @@ class RealtimeAudioTests(unittest.TestCase):
         self.assertTrue(resampler.consume_discontinuity())
         self.assertFalse(resampler.consume_discontinuity())
 
+    def test_decimator_3x_exact_length_continuity_and_stopband(self):
+        dec_stream = server._Decimator3x()
+        dec_single = server._Decimator3x()
+
+        t = np.arange(13440 * 3, dtype=np.float64) / 48_000.0
+        # Passband speech-band sum (440 Hz + 2200 Hz) + out-of-band alias tone (12 kHz).
+        sig = (
+            0.35 * np.sin(2.0 * np.pi * 440.0 * t)
+            + 0.20 * np.sin(2.0 * np.pi * 2200.0 * t)
+            + 0.30 * np.sin(2.0 * np.pi * 12000.0 * t)
+        ).astype(np.float32)
+
+        chunks = [dec_stream.process(sig[i : i + 13440]) for i in range(0, sig.size, 13440)]
+        self.assertEqual([c.size for c in chunks], [4480, 4480, 4480])
+        streamed = np.concatenate(chunks)
+        single = dec_single.process(sig)
+        # Streaming across 280ms chunks must match single-shot filtering to float32 precision.
+        self.assertLess(float(np.max(np.abs(streamed - single))), 1e-6)
+
+        # Out-of-band 12 kHz tone must be strongly attenuated (>90 dB) in 16 kHz output.
+        dec_alias = server._Decimator3x()
+        alias_in = (0.5 * np.sin(2.0 * np.pi * 12000.0 * t[:13440])).astype(np.float32)
+        alias_out = dec_alias.process(alias_in)[64:]
+        self.assertLess(float(np.sqrt(np.mean(alias_out**2))), 1e-5)
+
+        # reset() clears filter history cleanly.
+        dec_stream.reset()
+        zeros_out = dec_stream.process(np.zeros(480, dtype=np.float32))
+        self.assertEqual(zeros_out.size, 160)
+        self.assertEqual(float(np.max(np.abs(zeros_out))), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

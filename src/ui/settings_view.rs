@@ -1,14 +1,14 @@
 use crate::i18n::Strings;
 use crate::ui::app_view::{EasyRvcApp, HotkeyCaptureTarget, SettingsSection};
 use crate::ui::spectrum::{
-    ActionTone, PillTone, Spectrum, StatusTone, action_button, hairline, kbd_chip, pill_button,
-    status_badge, surface_card,
+    ActionTone, PillTone, Spectrum, StatusTone, action_button, hairline, icon_button, kbd_chip,
+    pill_button, status_badge, surface_card,
 };
 use crate::ui::state::truncate_display_path;
-use crate::update_check::UpdateStatus;
+use crate::update_check::{UpdateErrorStage, UpdateStatus, localize_update_error};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
     Context, Div, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
     StatefulInteractiveElement, Styled, div, px, relative,
@@ -298,19 +298,42 @@ impl EasyRvcApp {
                         .bg(sp.positive_soft)
                         .border(px(0.5))
                         .border_color(sp.positive)
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
                         .child(
                             div()
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(sp.positive)
                                 .child(msg),
-                        ),
+                        )
+                        .child(icon_button(
+                            "settings-update-dismiss-uptodate",
+                            sp,
+                            s.t("关闭", "Close"),
+                            false,
+                            true,
+                            24.0,
+                            Icon::new(IconName::Close)
+                                .size(px(13.0))
+                                .text_color(sp.positive),
+                            cx.listener(|this, _, _, cx| {
+                                this.dismiss_update_notice(cx);
+                            }),
+                        )),
                 );
             }
             UpdateStatus::Error {
+                stage,
                 message,
                 fallback_url,
             } => {
+                let prefix = match stage {
+                    UpdateErrorStage::Check => s.t("检查更新失败：", "Update check failed: "),
+                    UpdateErrorStage::Update => s.t("更新失败：", "Update failed: "),
+                };
+                let detail = localize_update_error(&message, s);
                 bar = bar.child(
                     h_flex()
                         .w_full()
@@ -331,22 +354,38 @@ impl EasyRvcApp {
                                 .min_w_0()
                                 .text_size(px(12.0))
                                 .text_color(sp.negative)
-                                .child(format!(
-                                    "{}{message}",
-                                    s.t("更新失败：", "Update failed: ")
-                                )),
+                                .child(format!("{prefix}{detail}")),
                         )
-                        .child(action_button(
-                            "settings-update-open-fallback",
-                            sp,
-                            ActionTone::Soft,
-                            Some(IconName::ExternalLink),
-                            s.t("前往发布页", "Open Releases"),
-                            true,
-                            cx.listener(move |this, _, _, _| {
-                                this.open_external_link(&fallback_url);
-                            }),
-                        )),
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(action_button(
+                                    "settings-update-open-fallback",
+                                    sp,
+                                    ActionTone::Soft,
+                                    Some(IconName::ExternalLink),
+                                    s.t("前往发布页", "Open Releases"),
+                                    true,
+                                    cx.listener(move |this, _, _, _| {
+                                        this.open_external_link(&fallback_url);
+                                    }),
+                                ))
+                                .child(icon_button(
+                                    "settings-update-dismiss-error",
+                                    sp,
+                                    s.t("关闭", "Close"),
+                                    false,
+                                    true,
+                                    24.0,
+                                    Icon::new(IconName::Close)
+                                        .size(px(13.0))
+                                        .text_color(sp.negative),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.dismiss_update_notice(cx);
+                                    }),
+                                )),
+                        ),
                 );
             }
             UpdateStatus::Idle | UpdateStatus::Checking | UpdateStatus::ReadyToInstall { .. } => {}

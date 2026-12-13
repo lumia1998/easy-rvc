@@ -290,3 +290,115 @@ class ModelRateTests(unittest.TestCase):
                 os.environ.pop("HF_ENDPOINT", None)
             else:
                 os.environ["HF_ENDPOINT"] = prev_hf
+
+    @torch.no_grad()
+    def test_fp16_synthesizer_with_fp32_vocoder_all_vocoders(self):
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        dtype = torch.float16 if device.startswith("cuda") else torch.float32
+        sample_rate = 48_000
+        strides = [12, 10, 2, 2]
+        kernels = [24, 20, 4, 4]
+        for use_f0, vocoder in [
+            (True, "HiFi-GAN"),
+            (False, "HiFi-GAN"),
+            (True, "MRF HiFi-GAN"),
+            (True, "RefineGAN"),
+        ]:
+            with self.subTest(vocoder=vocoder, use_f0=use_f0, device=device, dtype=dtype):
+                gin_channels = 256 if vocoder == "RefineGAN" else 16
+                inter_channels = 16
+                model = Synthesizer(
+                    17, 16, inter_channels, 16, 24, 2, 1, 3, 0.0, "1", [3],
+                    [[1, 3, 5]], strides, 16, kernels, 1, gin_channels, sample_rate,
+                    use_f0=use_f0, text_enc_hidden_dim=16, vocoder=vocoder,
+                ).to(device=device, dtype=dtype).eval()
+                if dtype == torch.float16:
+                    model.dec.float()
+                    for param in model.dec.parameters():
+                        self.assertEqual(param.dtype, torch.float32)
+
+                phone = torch.randn(1, 10, 16, device=device, dtype=dtype)
+                phone_lengths = torch.tensor([10], device=device, dtype=torch.int64)
+                sid = torch.tensor([0], device=device, dtype=torch.int64)
+                pitch = torch.full((1, 10), 100, device=device, dtype=torch.int64) if use_f0 else None
+                nsff0 = torch.full((1, 10), 220.0, device=device, dtype=torch.float32) if use_f0 else None
+
+                audio = model.infer(phone, phone_lengths, pitch, nsff0, sid, skip_head=2, unpadded=True)[0]
+                self.assertEqual(audio.shape, (1, 1, (sample_rate // 100) * 8))
+                self.assertEqual(audio.dtype, torch.float32)
+                self.assertTrue(torch.isfinite(audio).all().item())
+
+    @torch.inference_mode()
+    def test_hubert_hybrid_fp32_frontend_with_fp16_encoder(self):
+        cfg = types.SimpleNamespace(
+            hidden_size=32,
+            num_hidden_layers=12,
+            num_attention_heads=4,
+            intermediate_size=64,
+            classifier_proj_size=16,
+            conv_dim=[16, 16],
+            conv_stride=[5, 2],
+            conv_kernel=[10, 3],
+            conv_bias=False,
+            feat_extract_norm="group",
+            feat_proj_layer_norm=True,
+            num_conv_pos_embeddings=8,
+            num_conv_pos_embedding_groups=4,
+            do_stable_layer_norm=False,
+            layer_norm_eps=1e-5,
+        )
+        from rvc.configs.config import inference_config
+        from rvc.realtime.precision import configure_rocm_fast_backend
+
+        cfg_rt = inference_config()
+        device = cfg_rt.device if str(cfg_rt.device).startswith("cuda") else "cpu"
+        configure_rocm_fast_backend(device)
+        ref = HubertModelWithFinalProj(cfg).to(device=device, dtype=torch.float32).eval()
+        hyb = HubertModelWithFinalProj(cfg).to(device=device, dtype=torch.float32).eval()
+        hyb.load_state_dict(ref.state_dict())
+        hyb.fuse_qkv()
+        if device.startswith("cuda"):
+            hyb.to(dtype=torch.float16).keep_frontend_fp32()
+            self.assertEqual(hyb.feature_extractor.conv_layers[0].conv.weight.dtype, torch.float32)
+            self.assertEqual(hyb.feature_projection.projection.weight.dtype, torch.float32)
+            self.assertEqual(hyb.encoder.layer_norm.weight.dtype, torch.float16)
+        else:
+            hyb.keep_frontend_fp32()
+
+        wav = torch.randn(1, 1600, device=device, dtype=torch.float32)
+        y_ref_12 = ref(wav).last_hidden_state
+        y_hyb_12 = hyb(wav).last_hidden_state
+        self.assertTrue(torch.isfinite(y_hyb_12).all().item())
+        self.assertTrue(torch.allclose(y_ref_12, y_hyb_12.float(), atol=5e-2))
+
+        y_hyb_9 = hyb(wav, output_layer=9).last_hidden_state
+        proj = hyb.final_proj
+        y_proj = proj(y_hyb_9.to(dtype=proj.weight.dtype))
+        self.assertEqual(y_proj.shape[-1], 16)
+        self.assertTrue(torch.isfinite(y_proj).all().item())
+
+    @torch.inference_mode()
+    def test_phase_aligned_output_uses_clean_fade_in_when_sola_buffer_is_silent(self):
+        from rvc.realtime.core import VoiceChanger
+
+        vc = object.__new__(VoiceChanger)
+        vc.device = "cpu"
+        vc.block_frame = 256
+        vc.crossfade_frame = 64
+        vc.sola_search_frame = 16
+        vc.generate_strength()
+
+        t = torch.arange(vc.block_frame + vc.crossfade_frame + vc.sola_search_frame, dtype=torch.float32)
+        sig = 0.4 * torch.sin(2.0 * math.pi * 300.0 * t / AUDIO_SAMPLE_RATE)
+        # First block after silence: sola_buffer is zeros -> must equal clean fade-in (no phase chirp).
+        out_onset = vc._phase_aligned_output(sig, vc.block_frame)
+        expected_onset = sig[: vc.crossfade_frame] * vc.fade_in_window
+        self.assertTrue(torch.allclose(out_onset[: vc.crossfade_frame], expected_onset, atol=1e-6))
+
+        # Second block: sola_buffer now carries energy -> continuous sine wave stitches cleanly.
+        sig2 = 0.4 * torch.sin(2.0 * math.pi * 300.0 * (t + vc.block_frame) / AUDIO_SAMPLE_RATE)
+        out_cont = vc._phase_aligned_output(sig2, vc.block_frame)
+        expected_cont = 0.4 * torch.sin(
+            2.0 * math.pi * 300.0 * (torch.arange(vc.block_frame, dtype=torch.float32) + vc.block_frame) / AUDIO_SAMPLE_RATE
+        )
+        self.assertLess((out_cont - expected_cont).abs().max().item(), 2e-2)

@@ -568,6 +568,25 @@ pub(crate) fn ja_lookup(en: &'static str) -> &'static str {
         "Download & Upgrade" => "今すぐ更新",
         "Release Page" => "リリースページ",
         "Update failed: " => "更新に失敗しました：",
+        "Update check failed: " => "更新の確認に失敗しました：",
+        "Could not connect to GitHub. Check your network or proxy settings and try again." => {
+            "GitHub サーバーに接続できませんでした。ネットワークまたはプロキシ設定を確認してください。"
+        }
+        "Could not resolve GitHub host name. Check your network or DNS settings." => {
+            "GitHub のドメイン名を解決できませんでした。ネットワークまたは DNS 設定を確認してください。"
+        }
+        "Connection to GitHub timed out. Try again later or check your proxy settings." => {
+            "GitHub への接続がタイムアウトしました。時間をおいて再試行するかプロキシ設定を確認してください。"
+        }
+        "Network connection to GitHub was interrupted. Please try again." => {
+            "GitHub との接続が中断されました。時間をおいて再試行してください。"
+        }
+        "Secure TLS connection to GitHub failed. Check your proxy or system clock and try again." => {
+            "GitHub との安全な接続（TLS）に失敗しました。プロキシまたはシステム時刻を確認してください。"
+        }
+        "GitHub rate limit reached. Try again later or open the Releases page." => {
+            "GitHub のアクセス制限に達しました。時間をおいて再試行するかリリースページをご確認ください。"
+        }
         "Open Releases" => "リリース一覧を開く",
         "Clip Volume" => "クリップ音量",
 

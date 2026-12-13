@@ -1109,6 +1109,9 @@ impl EasyRvcApp {
                 }
 
                 let mut grid = v_flex().w_full().gap(px(8.0));
+                if apps.len() > app_cols * 3 {
+                    grid = grid.pr(px(12.0));
+                }
                 for chunk in apps.chunks(app_cols) {
                     let mut row = h_flex().w_full().gap(px(8.0));
                     for app in chunk {

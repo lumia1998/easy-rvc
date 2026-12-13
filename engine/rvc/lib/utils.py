@@ -133,7 +133,13 @@ class _SelfAttention(nn.Module):
         in_features = self.q_proj.in_features
         out_features = self.q_proj.out_features
         has_bias = self.q_proj.bias is not None
-        fused = nn.Linear(in_features, out_features * 3, bias=has_bias)
+        fused = nn.Linear(
+            in_features,
+            out_features * 3,
+            bias=has_bias,
+            device=self.q_proj.weight.device,
+            dtype=self.q_proj.weight.dtype,
+        )
         with torch.no_grad():
             fused.weight.copy_(
                 torch.cat([self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], dim=0)
@@ -264,11 +270,28 @@ class HubertModelWithFinalProj(nn.Module):
             ff.output_dense = Int8Linear(ff.output_dense, compute_dtype)
         return self
 
+    def keep_frontend_fp32(self):
+        """Keep the CNN feature extractor and projection LayerNorm in FP32.
+
+        Late feature-extractor layers shrink to ~0.1 amplitude where raw FP16
+        rounding error (~10%) gets amplified by LayerNorm and 12 Transformer
+        layers into severe phoneme drift.
+        """
+        self.feature_extractor.float()
+        self.feature_projection.float()
+        return self
+
     supports_output_layer = True
 
     def forward(self, input_values: torch.Tensor, output_layer: int = None):
+        fe_dtype = self.feature_extractor.conv_layers[0].conv.weight.dtype
+        if input_values.dtype != fe_dtype:
+            input_values = input_values.to(dtype=fe_dtype)
         x = self.feature_extractor(input_values).transpose(1, 2)
         x = self.feature_projection(x)
+        enc_dtype = self.encoder.layer_norm.weight.dtype
+        if x.dtype != enc_dtype:
+            x = x.to(dtype=enc_dtype)
         x = self.encoder(x, output_layer=output_layer)
         return types.SimpleNamespace(last_hidden_state=x)
 

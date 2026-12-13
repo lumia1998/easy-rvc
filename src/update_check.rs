@@ -23,6 +23,12 @@ pub struct ReleaseUpdate {
     pub checksums_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateErrorStage {
+    Check,
+    Update,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum UpdateStatus {
     #[default]
@@ -43,6 +49,7 @@ pub enum UpdateStatus {
         installer_path: PathBuf,
     },
     Error {
+        stage: UpdateErrorStage,
         message: String,
         fallback_url: String,
     },
@@ -115,6 +122,7 @@ impl UpdateManager {
                 Err(err) => Self::set_status(
                     &slot,
                     UpdateStatus::Error {
+                        stage: UpdateErrorStage::Check,
                         message: err,
                         fallback_url: GITHUB_RELEASES_FALLBACK.to_string(),
                     },
@@ -130,6 +138,7 @@ impl UpdateManager {
             Self::set_status(
                 &self.status,
                 UpdateStatus::Error {
+                    stage: UpdateErrorStage::Update,
                     message: "Release has no Windows installer asset.".into(),
                     fallback_url: update.url,
                 },
@@ -179,6 +188,7 @@ impl UpdateManager {
                     Err(err) => Self::set_status(
                         &slot,
                         UpdateStatus::Error {
+                            stage: UpdateErrorStage::Update,
                             message: err,
                             fallback_url: update.url,
                         },
@@ -195,6 +205,72 @@ impl UpdateManager {
             }
         }
     }
+
+    pub fn dismiss_notice(&self) {
+        if let Ok(mut guard) = self.status.lock() {
+            if matches!(*guard, UpdateStatus::Error { .. } | UpdateStatus::UpToDate) {
+                *guard = UpdateStatus::Idle;
+            }
+        }
+    }
+}
+
+/// Converts raw WinHTTP / HTTP failure strings into clear, localized user-facing messages.
+pub fn localize_update_error(raw: &str, s: crate::i18n::Strings) -> String {
+    let upper = raw.to_ascii_uppercase();
+    if upper.contains("0X80072EFD") || upper.contains("12029") {
+        return s
+            .t(
+                "无法连接到 GitHub 服务器，请检查网络或代理设置后重试。",
+                "Could not connect to GitHub. Check your network or proxy settings and try again.",
+            )
+            .to_string();
+    }
+    if upper.contains("0X80072EE7") || upper.contains("12007") {
+        return s
+            .t(
+                "无法解析 GitHub 域名，请检查网络连接或 DNS 设置。",
+                "Could not resolve GitHub host name. Check your network or DNS settings.",
+            )
+            .to_string();
+    }
+    if upper.contains("0X80072EE2") || upper.contains("12002") {
+        return s
+            .t(
+                "连接 GitHub 超时，请稍后重试或检查代理设置。",
+                "Connection to GitHub timed out. Try again later or check your proxy settings.",
+            )
+            .to_string();
+    }
+    if upper.contains("0X80072EFE") || upper.contains("12030") {
+        return s
+            .t(
+                "与 GitHub 的网络连接被中断，请稍后重试。",
+                "Network connection to GitHub was interrupted. Please try again.",
+            )
+            .to_string();
+    }
+    if upper.contains("0X80072F8F")
+        || upper.contains("0X80072F06")
+        || upper.contains("0X80072F0D")
+        || upper.contains("12175")
+    {
+        return s
+            .t(
+                "与 GitHub 的安全连接（TLS）失败，请检查代理或系统时间后重试。",
+                "Secure TLS connection to GitHub failed. Check your proxy or system clock and try again.",
+            )
+            .to_string();
+    }
+    if upper.contains("HTTP 403") || upper.contains("HTTP 429") {
+        return s
+            .t(
+                "GitHub 访问频率受限，请稍后重试或前往发布页查看。",
+                "GitHub rate limit reached. Try again later or open the Releases page.",
+            )
+            .to_string();
+    }
+    raw.to_string()
 }
 
 pub fn parse_semver(tag: &str) -> Option<(u32, u32, u32)> {
@@ -404,8 +480,30 @@ fn fetch_latest_release(current_version: &str) -> Result<Option<ReleaseUpdate>, 
     }
 }
 
+fn is_fast_retryable_winhttp_error(err: &str) -> bool {
+    let upper = err.to_ascii_uppercase();
+    upper.contains("0X80072EFD")
+        || upper.contains("0X80072EFE")
+        || upper.contains("0X80072F8F")
+        || upper.contains("0X80072F78")
+}
+
+fn retry_once_on_fast_reset<T>(mut f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    let started = std::time::Instant::now();
+    match f() {
+        Ok(val) => Ok(val),
+        Err(err) if started.elapsed() < Duration::from_secs(4) && is_fast_retryable_winhttp_error(&err) => {
+            std::thread::sleep(Duration::from_millis(350));
+            f()
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn fetch_latest_release_via_redirect(current_version: &str) -> Result<Option<ReleaseUpdate>, String> {
-    let location = http_head_redirect_location(GITHUB_LATEST_WEB_URL, current_version)?;
+    let location = retry_once_on_fast_reset(|| {
+        http_head_redirect_location(GITHUB_LATEST_WEB_URL, current_version)
+    })?;
     let tag = parse_release_tag_from_location(&location)
         .ok_or_else(|| "No published release found.".to_string())?;
     if !is_newer_version(&tag, current_version) {
@@ -438,7 +536,9 @@ fn fetch_latest_release_via_redirect(current_version: &str) -> Result<Option<Rel
 }
 
 fn fetch_latest_release_via_api(current_version: &str) -> Result<Option<ReleaseUpdate>, String> {
-    let body = http_get_text(GITHUB_LATEST_API_URL, current_version, 256 * 1024)?;
+    let body = retry_once_on_fast_reset(|| {
+        http_get_text(GITHUB_LATEST_API_URL, current_version, 256 * 1024)
+    })?;
     let json: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| format!("Invalid GitHub response: {e}"))?;
     let tag = json
@@ -511,6 +611,84 @@ fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
     Ok((host, port, path.to_string()))
 }
 
+#[cfg(any(windows, test))]
+fn parse_env_http_proxy(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("socks") {
+        return None;
+    }
+    let stripped = if let Some(rest) = lower.strip_prefix("https://") {
+        &trimmed[trimmed.len() - rest.len()..]
+    } else if let Some(rest) = lower.strip_prefix("http://") {
+        &trimmed[trimmed.len() - rest.len()..]
+    } else {
+        trimmed
+    };
+    let host_port = stripped.trim_end_matches('/');
+    if host_port.is_empty() || host_port.contains('@') {
+        return None;
+    }
+    Some(host_port.to_string())
+}
+
+#[cfg(windows)]
+fn resolve_env_https_proxy() -> Option<String> {
+    for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+        if let Ok(val) = std::env::var(key) {
+            if let Some(proxy) = parse_env_http_proxy(&val) {
+                return Some(proxy);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+unsafe fn open_winhttp_session(current_version: &str, receive_timeout_ms: i32) -> Result<*mut core::ffi::c_void, String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Networking::WinHttp::{
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NAMED_PROXY, WinHttpOpen,
+        WinHttpSetTimeouts,
+    };
+    use windows::core::PCWSTR;
+
+    fn wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain([0]).collect()
+    }
+
+    let ua = wide(&format!("Easy-RVC/{current_version}"));
+    let session = if let Some(proxy) = resolve_env_https_proxy() {
+        let proxy_w = wide(&proxy);
+        let bypass_w = wide("<local>");
+        WinHttpOpen(
+            PCWSTR(ua.as_ptr()),
+            WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+            PCWSTR(proxy_w.as_ptr()),
+            PCWSTR(bypass_w.as_ptr()),
+            0,
+        )
+    } else {
+        WinHttpOpen(
+            PCWSTR(ua.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    };
+    if session.is_null() {
+        return Err("WinHTTP initialization failed.".into());
+    }
+    // Allow sufficient headroom for international TCP/TLS handshakes (8–10s is common on high-jitter links).
+    let _ = WinHttpSetTimeouts(session, 8000, 12000, 10000, receive_timeout_ms);
+    Ok(session)
+}
+
 #[cfg(windows)]
 fn winhttp_stream<F>(
     url: &str,
@@ -525,12 +703,11 @@ where
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+        WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
         WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_CONTENT_LENGTH,
         WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
-        WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
-        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-        WinHttpSetTimeouts,
+        WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
     };
     use windows::core::PCWSTR;
 
@@ -551,19 +728,8 @@ where
 
     let (host, port, path) = parse_https_url(url)?;
     unsafe {
-        let ua = wide(&format!("Easy-RVC/{current_version}"));
-        let session = WinHttpOpen(
-            PCWSTR(ua.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        );
-        if session.is_null() {
-            return Err("WinHTTP initialization failed.".into());
-        }
+        let session = open_winhttp_session(current_version, timeout_ms)?;
         let _session_guard = HandleGuard(session);
-        let _ = WinHttpSetTimeouts(session, 5000, 6000, 6000, timeout_ms);
         let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
         let _ = WinHttpSetOption(
             Some(session),
@@ -670,11 +836,10 @@ fn http_head_redirect_location(url: &str, current_version: &str) -> Result<Strin
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+        WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
         WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
-        WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
-        WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReceiveResponse, WinHttpSendRequest,
-        WinHttpSetOption, WinHttpSetTimeouts,
+        WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpenRequest,
+        WinHttpQueryHeaders, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
     };
     use windows::core::PCWSTR;
 
@@ -695,19 +860,8 @@ fn http_head_redirect_location(url: &str, current_version: &str) -> Result<Strin
 
     let (host, port, path) = parse_https_url(url)?;
     unsafe {
-        let ua = wide(&format!("Easy-RVC/{current_version}"));
-        let session = WinHttpOpen(
-            PCWSTR(ua.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        );
-        if session.is_null() {
-            return Err("WinHTTP initialization failed.".into());
-        }
+        let session = open_winhttp_session(current_version, 15000)?;
         let _session_guard = HandleGuard(session);
-        let _ = WinHttpSetTimeouts(session, 5000, 6000, 6000, 8000);
         let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         let _ = WinHttpSetOption(
             Some(session),
@@ -793,7 +947,7 @@ pub(crate) fn http_get_text(url: &str, current_version: &str, max_bytes: usize) 
         url,
         current_version,
         accept,
-        8000,
+        15000,
         |chunk, _| {
             if buf.len() + chunk.len() > max_bytes {
                 return Err("Response exceeded maximum allowed size.".into());
@@ -1058,6 +1212,24 @@ mod tests {
         assert!(finish_download(0, None, 0, &mut record).is_err());
         assert!(finish_download(70000, Some(96000), 65536, &mut record).is_err());
         assert_eq!(progress, vec![(12000, None), (80000, None)]);
+    }
+
+    #[test]
+    fn localizes_common_winhttp_errors_and_parses_env_proxy() {
+        use crate::i18n::{ActiveLang, Strings};
+
+        let zh = Strings::new(ActiveLang::ZhCn);
+        let en = Strings::new(ActiveLang::EnUs);
+        let ja = Strings::new(ActiveLang::JaJp);
+        assert!(localize_update_error("Network request failed: 0x80072EFD", zh).contains("无法连接"));
+        assert!(localize_update_error("Network request failed: 0x80072EE2", en).contains("timed out"));
+        assert!(localize_update_error("Network request failed: 0x80072F8F", ja).contains("TLS"));
+        assert_eq!(localize_update_error("Custom detail", en), "Custom detail");
+
+        assert_eq!(parse_env_http_proxy("http://127.0.0.1:7890/").as_deref(), Some("127.0.0.1:7890"));
+        assert_eq!(parse_env_http_proxy("https://proxy.local:8080").as_deref(), Some("proxy.local:8080"));
+        assert_eq!(parse_env_http_proxy("socks5://127.0.0.1:1080"), None);
+        assert_eq!(parse_env_http_proxy("http://user:pass@127.0.0.1:7890"), None);
     }
 
     #[test]

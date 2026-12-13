@@ -418,9 +418,10 @@ class VoiceChanger:
         else:
             positions = torch.arange(needed, device=audio.device) + offset
         aligned = padded.index_select(0, positions)
-        aligned[: self.crossfade_frame] = phase_vocoder(
+        overlap_in = aligned[: self.crossfade_frame]
+        pv_out = phase_vocoder(
             self.sola_buffer,
-            aligned[: self.crossfade_frame],
+            overlap_in,
             self.fade_out_window,
             self.fade_in_window,
             window=self._pv_window,
@@ -429,6 +430,13 @@ class VoiceChanger:
             inv_orders=self._pv_inv_orders,
             time_pows=self._pv_time_pows,
             dft_tables=self._pv_dft_tables,
+        )
+        # On the first block after silence or reset, sola_buffer is all zeros;
+        # phase-warping against zero energy chirps the onset attack. Select a
+        # clean fade-in branchlessly so CUDA/HIP Graph capture stays valid.
+        has_prev = self.sola_buffer.square().sum() > 1e-10
+        aligned[: self.crossfade_frame] = torch.where(
+            has_prev, pv_out, overlap_in * self.fade_in_window
         )
         self.sola_buffer.copy_(aligned[block_size:needed])
         return aligned[:block_size]

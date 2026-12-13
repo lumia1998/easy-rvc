@@ -99,10 +99,18 @@ class RealtimeVoiceConverter:
             attn.fuse_qkv()
         self.cpt = None
         self.net_g.to(device=self.config.device, dtype=self.dtype).eval()
-        # Keep NSF harmonic sine-wave phase accumulation in FP32 to prevent phase drift.
-        if self.dtype == torch.float16 and hasattr(self.net_g.dec, "m_source"):
-            self.net_g.dec.m_source.float()
-        print(f"Synthesizer weights: {self.dtype}.", flush=True)
+        # Keep the waveform vocoder (including NSF harmonic phase synthesis) in FP32
+        # by default so 10-bit FP16 mantissa rounding never injects high-frequency hiss.
+        if self.dtype == torch.float16:
+            if os.environ.get("EASY_RVC_FP16_DECODER") == "1":
+                if hasattr(self.net_g.dec, "m_source"):
+                    self.net_g.dec.m_source.float()
+                print(f"Synthesizer weights: {self.dtype} (FP16 vocoder).", flush=True)
+            else:
+                self.net_g.dec.float()
+                print(f"Synthesizer weights: {self.dtype} (FP32 vocoder).", flush=True)
+        else:
+            print(f"Synthesizer weights: {self.dtype}.", flush=True)
 
     def inference(
         self,
@@ -323,7 +331,8 @@ class Realtime_Pipeline:
                 and self.index.d != self.vc.text_enc_hidden_dim
             )
             if self.version == "v1" and not raw_index:
-                feats = self.hubert_model.final_proj(feats)
+                project = self.hubert_model.final_proj
+                feats = project(feats.to(dtype=project.weight.dtype))
             feats = feats.to(self.dtype)
 
             feats = torch.cat((feats, feats[:, -1:, :]), 1)
@@ -339,9 +348,10 @@ class Realtime_Pipeline:
 
             if raw_index:
                 project = self.hubert_model.final_proj
-                feats = project(feats.to(self.embedder_dtype)).to(self.dtype)
+                proj_dtype = project.weight.dtype
+                feats = project(feats.to(proj_dtype)).to(self.dtype)
                 if feats0 is not None:
-                    feats0 = project(feats0.to(self.embedder_dtype)).to(self.dtype)
+                    feats0 = project(feats0.to(proj_dtype)).to(self.dtype)
 
             feats = F.interpolate(feats.permute(0, 2, 1), scale_factor=2).permute(
                 0, 2, 1
@@ -364,6 +374,9 @@ class Realtime_Pipeline:
                 pitch_p, pitchf_p = None, None
 
             head = max(0, min(feats.shape[1] - 1, feats.shape[1] - return_length))
+            # Pass a short slice of already-computed left context into flow+dec so
+            # the crossfade head never starts on zero-padded dilated-conv edges.
+            dec_pad = min(head, 6)
             self._p_len_tensor.fill_(p_len)
             out_audio = self.vc.inference(
                 feats,
@@ -372,8 +385,12 @@ class Realtime_Pipeline:
                 pitch_p,
                 pitchf_p,
                 None,
-                head,
+                head - dec_pad,
             )
+            if dec_pad > 0:
+                trim = dec_pad * (int(self.tgt_sr) // 100)
+                if out_audio.shape[0] > trim:
+                    out_audio = out_audio[trim:]
             return self._finish_audio(out_audio, audio, return_length, volume_envelope)
 
     def _finish_audio(self, out_audio, audio, return_length, volume_envelope):
@@ -546,8 +563,11 @@ def create_pipeline(
         except Exception:
             pass
 
+    # Weight-only INT8 dequantizes to FP16 on every call (both slower and noisier
+    # than pure FP16 Fused-QKV), so keep it opt-in for tight-VRAM setups.
     use_int8_hubert = (
         dtype in (torch.float16, torch.bfloat16)
+        and os.environ.get("EASY_RVC_INT8_HUBERT") == "1"
         and os.environ.get("EASY_RVC_DISABLE_INT8_HUBERT") != "1"
     )
     hubert_key = (embedder_model, embedder_model_custom, str(target_device), dtype, use_int8_hubert)
@@ -582,11 +602,16 @@ def create_pipeline(
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError("已取消模型加载")
         hubert_model.to(device=vc.config.device, dtype=dtype).eval()
+        if dtype == torch.float16 and isinstance(hubert_model, HubertModelWithFinalProj):
+            hubert_model.keep_frontend_fp32()
         with _CACHE_LOCK:
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("已取消模型加载")
             _HUBERT_CACHE[hubert_key] = hubert_model
-        mode_tag = "INT8 Fused-QKV" if use_int8_hubert else "Fused-QKV"
+        if use_int8_hubert:
+            mode_tag = "FP32-Frontend + INT8 Fused-QKV" if dtype == torch.float16 else "INT8 Fused-QKV"
+        else:
+            mode_tag = "FP32-Frontend + Fused-QKV" if dtype == torch.float16 else "Fused-QKV"
         print(f"HuBERT weights: {dtype} ({mode_tag}).", flush=True)
 
     # Enforce exact feature-dimension match (256 for RVC v1, 768 for RVC v2) so a mismatched

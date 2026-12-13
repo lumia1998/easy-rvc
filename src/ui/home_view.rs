@@ -506,6 +506,7 @@ impl EasyRvcApp {
             v_flex()
                 .flex_1()
                 .w_full()
+                .px(px(pad_x))
                 .items_center()
                 .justify_center()
                 .gap(px(12.0))
@@ -585,6 +586,7 @@ impl EasyRvcApp {
             v_flex()
                 .flex_1()
                 .w_full()
+                .px(px(pad_x))
                 .items_center()
                 .justify_center()
                 .gap(px(10.0))
@@ -611,7 +613,11 @@ impl EasyRvcApp {
                 }))
                 .into_any_element()
         } else if self.model_grid_view {
-            let mut rows = v_flex().w_full().gap(px(10.0)).pb(px(18.0));
+            let mut rows = v_flex()
+                .w_full()
+                .px(px(pad_x))
+                .gap(px(10.0))
+                .pb(px(18.0));
 
             for chunk in filtered_models.chunks(grid_cols) {
                 let mut row = h_flex().w_full().gap(px(10.0));
@@ -635,6 +641,7 @@ impl EasyRvcApp {
         } else {
             let rows = v_flex()
                 .w_full()
+                .px(px(pad_x))
                 .gap(px(4.0))
                 .pb(px(18.0))
                 .children(filtered_models.into_iter().map(|(idx, m)| {
@@ -657,15 +664,20 @@ impl EasyRvcApp {
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            .px(px(pad_x))
             .pt(px(pad_top))
             .gap(px(12.0))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.import_model_paths(paths.paths().to_vec(), window, cx);
             }))
-            .child(header)
-            .children(setup_reminder)
-            .children(search_bar)
+            .child(
+                v_flex()
+                    .w_full()
+                    .px(px(pad_x))
+                    .gap(px(12.0))
+                    .child(header)
+                    .children(setup_reminder)
+                    .children(search_bar),
+            )
             .child(body)
     }
 
