@@ -150,8 +150,10 @@ pub struct StartEngineParams {
     pub input_device: Option<String>,
     pub input_device_id: Option<String>,
     pub output_device: Option<String>,
+    pub output_device_id: Option<String>,
     pub virtual_output: bool,
     pub monitor_device: Option<String>,
+    pub monitor_device_id: Option<String>,
     pub pitch: i32,
     pub f0_method: String,
     pub index_rate: f32,
@@ -530,13 +532,25 @@ impl EngineBridge {
                 }
             }
             "audio_rebind_failed" => {
-                t.rebind = RebindState::Failed { refresh: v["refresh"].as_bool().unwrap_or(false) };
-                t.running = v["running"].as_bool().unwrap_or(false);
+                let refresh = v["refresh"].as_bool().unwrap_or(false);
+                let running = v["running"].as_bool().unwrap_or(false);
+                let device = v["device"].as_str().unwrap_or("input");
+                t.rebind = RebindState::Failed { refresh };
+                t.running = running;
                 if !t.running {
-                    t.lost_device = Some(v["device"].as_str().unwrap_or("input").to_owned());
+                    t.lost_device = Some(device.to_owned());
                 }
-                t.last_error = v["message"].as_str().map(str::to_owned);
-                t.error_seq += 1;
+                if let Some(msg) = v["message"].as_str() {
+                    if let Some(log_buf) = logs {
+                        Self::push_log(log_buf, format!("Audio rebind ({device}) failed: {msg}"));
+                    }
+                    // Recoverable PortAudio-snapshot misses (refresh=true) and non-fatal optional
+                    // monitor misses stay in engine logs instead of spamming persistent UI error banners.
+                    if !running && !refresh {
+                        t.last_error = Some(msg.to_owned());
+                        t.error_seq += 1;
+                    }
+                }
             }
             "monitor_status" if request == Some(t.request_id) => {
                 t.monitor_stalled = v["stalled"].as_bool().unwrap_or(false);
@@ -764,8 +778,10 @@ impl EngineBridge {
             "input_device": params.input_device,
             "input_device_id": params.input_device_id,
             "output_device": params.output_device,
+            "output_device_id": params.output_device_id,
             "virtual_output": params.virtual_output,
             "monitor_device": params.monitor_device,
+            "monitor_device_id": params.monitor_device_id,
             "pitch": params.pitch,
             "f0_method": params.f0_method,
             "index_rate": params.index_rate,
@@ -816,6 +832,14 @@ impl EngineBridge {
         state.request_id = request;
         state.rebind = RebindState::Pending;
         Ok(request)
+    }
+
+    pub fn cancel_pending_rebind(&self, request_id: u64) {
+        if let Ok(mut state) = self.telemetry.lock() {
+            if state.request_id == request_id && state.rebind == RebindState::Pending {
+                state.rebind = RebindState::Idle;
+            }
+        }
     }
 
     pub fn update_live(&self, patch: Value) {
@@ -1213,6 +1237,51 @@ server.main()
     }
 
     #[test]
+    fn recoverable_rebind_failure_does_not_spam_error_banner_and_timeout_clears_pending() {
+        let t = Arc::new(Mutex::new(EngineTelemetry {
+            process_id: Some(42), request_id: 20, running: true,
+            model_load: ModelLoadState::Ready, rebind: RebindState::Pending,
+            ..EngineTelemetry::default()
+        }));
+        let send = |event: Value| EngineBridge::apply_event(&t, 42, &event);
+        send(json!({
+            "type": "audio_rebind_failed", "request_id": 20, "running": true,
+            "device": "monitor", "refresh": true,
+            "message": "Audio endpoint is not in the PortAudio snapshot",
+        }));
+        {
+            let mut s = t.lock().unwrap();
+            assert_eq!(s.rebind, RebindState::Failed { refresh: true });
+            assert_eq!(s.error_seq, 0);
+            assert!(s.last_error.is_none());
+            // Terminal non-refresh failure while stopped still raises an error.
+            s.request_id = 21;
+            s.rebind = RebindState::Pending;
+        }
+        send(json!({
+            "type": "audio_rebind_failed", "request_id": 21, "running": false,
+            "device": "input", "refresh": false, "message": "Device busy",
+        }));
+        {
+            let s = t.lock().unwrap();
+            assert_eq!(s.error_seq, 1);
+            assert_eq!(s.last_error.as_deref(), Some("Device busy"));
+            assert_eq!(s.lost_device.as_deref(), Some("input"));
+        }
+
+        let bridge = EngineBridge::new();
+        {
+            let mut s = bridge.telemetry.lock().unwrap();
+            s.request_id = 30;
+            s.rebind = RebindState::Pending;
+        }
+        bridge.cancel_pending_rebind(29);
+        assert_eq!(bridge.snapshot().rebind, RebindState::Pending);
+        bridge.cancel_pending_rebind(30);
+        assert_eq!(bridge.snapshot().rebind, RebindState::Idle);
+    }
+
+    #[test]
     fn lost_stream_is_terminal_but_not_a_stop_ack() {
         let t = Arc::new(Mutex::new(EngineTelemetry {
             process_id: Some(42), request_id: 12, running: true,
@@ -1499,8 +1568,10 @@ server.main()
                 input_device: None,
                 input_device_id: None,
                 output_device: None,
+                output_device_id: None,
                 virtual_output: true,
                 monitor_device: None,
+                monitor_device_id: None,
                 pitch: 0,
                 f0_method: "fcpe".into(),
                 index_rate: 0.5,

@@ -937,7 +937,10 @@ impl EasyRvcApp {
                 this.banner_notice = Some(match result {
                     Ok(report) if report.failed.is_empty() => BannerNotice::info(preset_download_notice(s, report)),
                     Ok(report) => {
-                        let names = report.failed.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                        let mut names = report.failed.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                        if report.failed.len() > 3 {
+                            names.push('…');
+                        }
                         let retry = s.t("再次点击默认音效可补下载。", "Click Default Sounds again to retry.");
                         BannerNotice::error(format!("{} ({names}) · {retry}", preset_download_notice(s, report)))
                     }

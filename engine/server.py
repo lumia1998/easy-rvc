@@ -153,6 +153,21 @@ def _runtime_fingerprint():
                 for binary in sorted(os.listdir(lib)):
                     if binary.lower().endswith((".dll", ".so")):
                         files.append(stamp(os.path.join(lib, binary)))
+        # Track standalone ROCm SDK runtime DLLs and reused-venv overlay hooks when present.
+        for opt in ("_rocm_sdk_core", "_rocm_sdk_libraries", "rocm_bootstrap"):
+            spec = importlib.util.find_spec(opt)
+            if spec is not None and spec.origin:
+                files.append(stamp(spec.origin))
+                bin_dir = os.path.join(os.path.dirname(spec.origin), "bin")
+                if os.path.isdir(bin_dir):
+                    for binary in sorted(os.listdir(bin_dir)):
+                        if binary.lower().endswith((".dll", ".so")):
+                            files.append(stamp(os.path.join(bin_dir, binary)))
+        site_dir = os.path.join(sys.prefix, "Lib", "site-packages")
+        for overlay in ("easy_rvc_reused_torch.pth", "sitecustomize.py"):
+            overlay_path = os.path.join(site_dir, overlay)
+            if os.path.isfile(overlay_path):
+                files.append(stamp(overlay_path))
         masks = [os.getenv(key) for key in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")]
         data = json.dumps([sys.version, sys.base_prefix, files, masks, _display_drivers()], sort_keys=True)
         return hashlib.sha256(data.encode()).hexdigest()
@@ -265,6 +280,27 @@ LATENCY_PRESETS = {
 }
 
 
+_WASAPI_LOOKUP_CACHE: dict[str, object] = {}
+
+
+def _wasapi_lookup_fn(sd):
+    libname = getattr(sd, "_libname", None)
+    if not libname:
+        return None
+    key = str(libname)
+    if key not in _WASAPI_LOOKUP_CACHE:
+        import ctypes as ct
+
+        try:
+            lookup = ct.CDLL(key).PaWasapi_GetIMMDevice
+            lookup.argtypes = (ct.c_int, ct.POINTER(ct.c_void_p))
+            lookup.restype = ct.c_int
+        except (AttributeError, OSError, TypeError, ValueError):
+            lookup = None
+        _WASAPI_LOOKUP_CACHE[key] = lookup
+    return _WASAPI_LOOKUP_CACHE[key]
+
+
 def _wasapi_endpoint_id(sd, index: int) -> str | None:
     """Read the MMDevice ID borrowed from PortAudio's current WASAPI enumeration."""
     if sys.platform != "win32":
@@ -272,10 +308,10 @@ def _wasapi_endpoint_id(sd, index: int) -> str | None:
     import ctypes as ct
 
     try:
+        lookup = _wasapi_lookup_fn(sd)
+        if lookup is None:
+            return None
         device = ct.c_void_p()
-        lookup = ct.CDLL(sd._libname).PaWasapi_GetIMMDevice
-        lookup.argtypes = (ct.c_int, ct.POINTER(ct.c_void_p))
-        lookup.restype = ct.c_int
         if lookup(index, ct.byref(device)) != 0 or not device.value:
             return None
         # IMMDevice::GetId is slot 5 after IUnknown, Activate and OpenPropertyStore.
@@ -322,8 +358,19 @@ def _find_device_by_name(sd, name: str | None, kind: str, endpoint_id: str | Non
     if endpoint_id:
         # PortAudio indices can change on every reinitialization. Never map a
         # missing endpoint to a similarly named mic (even an exact duplicate).
-        return next((idx for idx, d in candidates if api_rank(d) == 0
-                     and _wasapi_endpoint_id(sd, idx) == endpoint_id), None)
+        # Fall back to strict name matching only when PortAudio cannot resolve
+        # any WASAPI endpoint IDs at all (e.g. an external Conda PortAudio DLL).
+        resolved_any = False
+        for idx, d in candidates:
+            if api_rank(d) != 0:
+                continue
+            ep = _wasapi_endpoint_id(sd, idx)
+            if ep is not None:
+                resolved_any = True
+                if ep == endpoint_id:
+                    return idx
+        if resolved_any or not name:
+            return None
 
     if name:
         target = name.casefold()
@@ -1139,10 +1186,17 @@ class RealtimeAudioEngine:
         )
         virtual_output = bool(cfg.get("virtual_output", True))
         output_idx = (
-            _find_device_by_name(sd, cfg.get("output_device") or "CABLE Input", "output")
+            _find_device_by_name(
+                sd,
+                cfg.get("output_device") or "CABLE Input",
+                "output",
+                cfg.get("output_device_id"),
+            )
             if virtual_output else None
         )
-        monitor_idx = _find_device_by_name(sd, cfg.get("monitor_device"), "monitor")
+        monitor_idx = _find_device_by_name(
+            sd, cfg.get("monitor_device"), "monitor", cfg.get("monitor_device_id")
+        )
 
         if input_idx is None and self.voice_enabled:
             raise RuntimeError("未找到可用的物理麦克风输入设备。")
@@ -1338,6 +1392,7 @@ class RealtimeAudioEngine:
                 size = block if kind == "input" else self._input_block
                 inputs = queue.Queue(maxsize=max(2, math.ceil(self._block_frame / TARGET_SR * sr / size) * 2))
             mon_buf = self._new_audio_buffer(rate if kind == "monitor" else self._mon_sr)
+            retired_source = None
             with self._state_lock:
                 if worker is not self._voice_worker or prior != self._request_id or worker.stopped.is_set():
                     raise RuntimeError("Audio session changed while opening device")
@@ -1355,6 +1410,12 @@ class RealtimeAudioEngine:
                 else:
                     self._mon_sr = rate
                     worker.monitor_stalled = False
+                # Detach incompatible soundpad tracks BEFORE enabling the new stream
+                # callback so the replacement output never pulls mismatched channels/rate.
+                if kind == "monitor":
+                    self.soundpad.detach_track(monitor=True)
+                elif kind == "output" and old_output_format != (self._output_sr, self._output_channels):
+                    retired_source = self.soundpad.detach_track(monitor=False)
                 self._mon_buf = mon_buf
                 if primary:
                     self._out_buf, self._gate = out_buf, gate
@@ -1378,13 +1439,9 @@ class RealtimeAudioEngine:
                                        "message": str(error)})
             return
         self._retire_stream(old)
-        if kind == "monitor":
-            playback_id, _ = self.soundpad.playback_state()
-            self.soundpad.finish_track(monitor=True, playback_id=playback_id)
-        elif kind == "output" and old_output_format != (self._output_sr, self._output_channels):
-            # An app loopback or decoded sound is bound to its original format.
-            playback_id, _ = self.soundpad.playback_state()
-            self.soundpad.finish_track(monitor=False, playback_id=playback_id)
+        if retired_source is not None:
+            with suppress(Exception):
+                retired_source.close()
 
     def _on_input(self, indata, frames, time_info, status):
         self._last_callback["input"] = time.monotonic()
@@ -1402,7 +1459,15 @@ class RealtimeAudioEngine:
             outdata.fill(0)
         sfx = self.soundpad.pull_frames(outdata.shape[0], monitor=monitor)
         if sfx is not None:
-            outdata[:] = soft_mix(outdata, sfx[:, None] if sfx.ndim == 1 else sfx)
+            if sfx.ndim == 1:
+                sfx_arr = sfx[:, None]
+            elif sfx.shape[1] == outdata.shape[1] or sfx.shape[1] == 1:
+                sfx_arr = sfx
+            elif outdata.shape[1] == 1:
+                sfx_arr = sfx.mean(axis=1, keepdims=True)
+            else:
+                sfx_arr = sfx[:, : outdata.shape[1]]
+            outdata[:] = soft_mix(outdata, sfx_arr)
         else:
             np.clip(outdata, -1.0, 1.0, out=outdata)
 

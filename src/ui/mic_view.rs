@@ -23,7 +23,13 @@ impl EasyRvcApp {
         let vb_ok = self.audio_env.has_vbcable();
         let vb_unavailable = self.audio_env.vbcable_installed_but_unavailable();
         let mics = self.audio_env.physical_mics();
-        let preferred = self.config.preferred_input_device.clone();
+        let selected_pref = self
+            .config
+            .preferred_input_device
+            .as_deref()
+            .and_then(|key| self.audio_env.select_mic(Some(key), None, None))
+            .map(|d| d.id.clone())
+            .or_else(|| self.config.preferred_input_device.clone());
         let resolved_auto_name = self.mic_follow
             .selected(&self.audio_env, None)
             .map(|d| d.name.clone());
@@ -88,7 +94,7 @@ impl EasyRvcApp {
         for chunk in indexed_mics.chunks(mic_cols) {
             let mut row = h_flex().w_full().gap(px(8.0));
             for (idx, (val, label)) in chunk {
-                let is_active = preferred == *val;
+                let is_active = selected_pref == *val;
                 let val_click = val.clone();
                 let val_key = val.clone();
                 let bg = if is_active {

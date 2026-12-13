@@ -436,10 +436,19 @@ class VoiceChanger:
     def _graph_phase_output(self, audio, block_size):
         if self._sola_graph_failed:
             return self._phase_aligned_output(audio, block_size)
-        key = (tuple(audio.shape), audio.dtype, audio.device, block_size)
+        pool = getattr(self.vc_model.pipeline, "_graph_pool", None)
+        key = (tuple(audio.shape), audio.dtype, audio.device, block_size, id(pool))
         cache = self._sola_graph_cache
         if cache is None or cache[0] != key:
-            self._sola_graph_cache = None
+            if cache is not None:
+                graph_old = cache[2]
+                self._sola_graph_cache = None
+                if hasattr(graph_old, "reset"):
+                    try:
+                        torch.cuda.synchronize(self.device)
+                        graph_old.reset()
+                    except Exception:
+                        pass
             static_audio = torch.empty_like(audio)
             static_audio.copy_(audio)
             saved = self.sola_buffer.clone()
@@ -453,7 +462,6 @@ class VoiceChanger:
                         self._phase_aligned_output(static_audio, block_size)
                 original_stream.wait_stream(warmup_stream)
                 graph = torch.cuda.CUDAGraph()
-                pool = getattr(self.vc_model.pipeline, "_graph_pool", None)
                 with torch.cuda.graph(graph, pool=pool):
                     output = self._phase_aligned_output(static_audio, block_size)
                 cache = (key, static_audio, graph, output)
@@ -568,7 +576,12 @@ class VoiceChanger:
         )
         cache = self._unified_graph_cache
         if cache is None or cache[0] != key:
-            self._unified_graph_cache = None
+            if cache is not None:
+                # Rotate the private pool whenever the sole unified graph is replaced.
+                pipe._release_graphs(self._release_graphs)
+                pipe._new_graph_pool()
+                if not pipe._graph_supported:
+                    return None
             saved_conv = rt.convert_buffer.clone()
             saved_pitch = rt.pitch_buffer.clone()
             saved_pitchf = rt.pitchf_buffer.clone()

@@ -88,6 +88,45 @@ class RealtimeAudioTests(unittest.TestCase):
                 driver.side_effect = OSError("registry unavailable")
                 self.assertIsNone(server._runtime_fingerprint())
 
+    def test_fast_probe_invalidates_rocm_sdk_dll_and_reuse_overlay(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            torch_dir = root / "torch"
+            (torch_dir / "lib").mkdir(parents=True)
+            (torch_dir / "__init__.py").write_text("")
+            (torch_dir / "version.py").write_text("v=1")
+            (torch_dir / "lib" / "torch_hip.dll").write_bytes(b"a")
+
+            rocm_dir = root / "_rocm_sdk_core"
+            (rocm_dir / "bin").mkdir(parents=True)
+            (rocm_dir / "__init__.py").write_text("")
+            rocm_dll = rocm_dir / "bin" / "amdhip64_7.dll"
+            rocm_dll.write_bytes(b"hip-v1")
+
+            site = root / "Lib" / "site-packages"
+            site.mkdir(parents=True)
+            (root / "pyvenv.cfg").write_text("home = .\n")
+            overlay = site / "sitecustomize.py"
+            overlay.write_text("# v1\n")
+
+            def fake_find(name):
+                if name == "_rocm_sdk_core":
+                    return types.SimpleNamespace(origin=str(rocm_dir / "__init__.py"))
+                if name in ("_rocm_sdk_libraries", "rocm_bootstrap"):
+                    return None
+                return types.SimpleNamespace(origin=str(torch_dir / "__init__.py"))
+
+            with patch("importlib.util.find_spec", side_effect=fake_find), \
+                 patch.object(server.sys, "prefix", str(root)), \
+                 patch.object(server, "_display_drivers", return_value=["driver1"]):
+                base = server._runtime_fingerprint()
+                self.assertIsNotNone(base)
+                rocm_dll.write_bytes(b"hip-v2-longer")
+                after_rocm = server._runtime_fingerprint()
+                self.assertNotEqual(base, after_rocm)
+                overlay.write_text("# v2 changed\n")
+                self.assertNotEqual(after_rocm, server._runtime_fingerprint())
+
     def test_hot_swap_is_atomic_and_old_callbacks_cannot_submit(self):
         sd = self.fake_sd()
         sd.query_devices().append(dict(sd.query_devices(0), name="PICO", default_samplerate=44100))
@@ -254,6 +293,77 @@ class RealtimeAudioTests(unittest.TestCase):
         with patch.object(server, "_wasapi_endpoint_id", side_effect=lambda sd, idx: f"id-{idx}"):
             self.assertEqual(find(sd, "old label", "input", "id-3"), 3)
             self.assertIsNone(find(sd, "USB Mic", "input", "id-4"))
+        # When PortAudio cannot resolve any WASAPI IDs (missing symbol), fall back to
+        # strict unique exact-name match while still refusing duplicates or substrings.
+        with patch.object(server, "_wasapi_endpoint_id", return_value=None):
+            self.assertIsNone(find(sd, "USB Mic", "input", "id-missing"))
+            sd.query_devices().pop()
+            self.assertEqual(find(sd, "USB Mic", "input", "id-missing"), 0)
+            self.assertIsNone(find(sd, "USB", "input", "id-missing"))
+
+    def test_rebind_output_detaches_mismatched_app_audio_before_activating_new_stream(self):
+        sd = self.fake_sd()
+        sd.query_devices().append(dict(
+            name="Mono Output", hostapi=0, max_input_channels=0,
+            max_output_channels=1, default_samplerate=44100,
+        ))
+        engine = server.RealtimeAudioEngine()
+        closed = []
+
+        class StereoAppSource:
+            active = True
+
+            def pull_frames(self, num_frames, volume):
+                return np.full((num_frames, 2), 0.25 * volume, dtype=np.float32)
+
+            def close(self):
+                closed.append(True)
+
+        with patch.dict(sys.modules, {"sounddevice": sd}), patch.object(server, "emit"):
+            try:
+                engine.start({"request_id": 1})
+                engine.soundpad.use_app_audio(StereoAppSource(), "App", playback_id=5)
+                callback_errors = []
+                original_retire = engine._retire_stream
+
+                def retire_and_fire_new_callback(old_stream):
+                    # Simulate the new 1ch PortAudio callback firing while old_stream is closing.
+                    mono_out = np.zeros((128, 1), dtype=np.float32)
+                    try:
+                        engine._out_stream.callback(mono_out, 128, None, None)
+                    except Exception as err:
+                        callback_errors.append(err)
+                    original_retire(old_stream)
+
+                with patch.object(engine, "_retire_stream", side_effect=retire_and_fire_new_callback):
+                    engine.rebind_audio({
+                        "previous_request_id": 1, "request_id": 2,
+                        "device": "output", "name": "Mono Output",
+                    })
+                self.assertEqual(callback_errors, [])
+                self.assertEqual(closed, [True])
+                self.assertIsNone(engine.soundpad.current_path)
+            finally:
+                engine.stop(3)
+
+    def test_render_downmixes_stereo_sfx_into_mono_output_without_broadcast_error(self):
+        engine = server.RealtimeAudioEngine()
+        engine.running = True
+        engine.voice_enabled = False
+
+        class StereoSource:
+            active = True
+
+            def pull_frames(self, num_frames, volume):
+                return np.full((num_frames, 2), 0.4, dtype=np.float32)
+
+            def close(self):
+                pass
+
+        engine.soundpad.use_app_audio(StereoSource(), "Stereo", playback_id=1)
+        out = np.zeros((64, 1), dtype=np.float32)
+        engine._render(out, monitor=False)
+        self.assertTrue(np.allclose(out, 0.4, atol=1e-5))
 
     def test_watchdog_during_warmup_and_reconnect_rejects_old_callbacks(self):
         engine = server.RealtimeAudioEngine()

@@ -256,10 +256,9 @@ impl EasyRvcApp {
             }
             enabled_vbcable_here = true;
         }
-        let monitor_dev = self
-            .audio_env
-            .default_physical_speaker()
-            .map(|d| d.name.clone());
+        let monitor_endpoint = self.audio_env.default_physical_speaker().cloned();
+        let monitor_dev = monitor_endpoint.as_ref().map(|d| d.name.clone());
+        let monitor_dev_id = monitor_endpoint.as_ref().map(|d| d.id.clone());
         if preview_only && monitor_dev.is_none() {
             self.banner_notice = Some(BannerNotice::error(s.t(
                 "未找到可用的本机耳机或扬声器，无法进行本机试听。",
@@ -291,9 +290,11 @@ impl EasyRvcApp {
             index_path,
             input_device: chosen_mic.as_ref().filter(|_| enable_rvc).map(|mic| mic.name.clone()),
             input_device_id: chosen_mic.as_ref().filter(|_| enable_rvc).map(|mic| mic.id.clone()),
-            output_device: vb_render.map(|device| device.name),
+            output_device: vb_render.as_ref().map(|device| device.name.clone()),
+            output_device_id: vb_render.as_ref().map(|device| device.id.clone()),
             virtual_output: use_virtual_output,
             monitor_device: monitor_dev,
+            monitor_device_id: monitor_dev_id,
             pitch: self.current_pitch(),
             f0_method: self.config.f0_method.as_str().to_string(),
             index_rate: self.current_index_rate(),

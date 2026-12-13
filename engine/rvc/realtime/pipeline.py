@@ -444,7 +444,11 @@ class Realtime_Pipeline:
             torch.backends.cudnn.benchmark,
         )
         if self._graph_cache is None or self._graph_cache[0] != key:
-            self._graph_cache = None
+            if self._graph_cache is not None:
+                self._release_graphs()
+                self._new_graph_pool()
+                if not self._graph_supported:
+                    return self._voice_conversion(audio, pitch, pitchf, **options)
             saved_pitch = pitch.clone() if pitch is not None else None
             saved_pitchf = pitchf.clone() if pitchf is not None else None
             original_stream = torch.cuda.current_stream(self.device)

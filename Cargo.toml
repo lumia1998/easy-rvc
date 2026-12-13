@@ -1,6 +1,6 @@
 [package]
 name = "easy-rvc"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 description = "Ultra-lightweight GPUI realtime RVC voice changer with one-click mic hijacking, VAD gate, and Soundpad"
 license = "MIT"

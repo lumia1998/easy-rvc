@@ -199,6 +199,63 @@ class ModelRateTests(unittest.TestCase):
             self.assertIsNone(pipe._graph_pool)
             self.assertEqual(pipe.index_generation, 3)
 
+    def test_unified_graph_key_mismatch_rotates_pool_before_recapture(self):
+        from unittest.mock import Mock, patch
+        import numpy as np
+        from rvc.realtime.core import VoiceChanger
+        from rvc.realtime.pipeline import Realtime_Pipeline
+
+        events = []
+        pipe = object.__new__(Realtime_Pipeline)
+        pipe.device, pipe.dtype, pipe.embedder_dtype = "cuda", torch.float32, torch.float32
+        pipe._graph_supported, pipe._graph_failed = True, False
+        pipe._graph_pool = ("pool-1",)
+        pipe._graph_cache = None
+        pipe.f0_method = "fcpe"
+        pipe.index = types.SimpleNamespace(loaded=False, is_gpu=False)
+        pipe.index_generation = 0
+        pipe._f0_scale = torch.ones(1)
+        pipe.vc = types.SimpleNamespace(net_g=object())
+        pipe.hubert_model = object()
+        pipe.f0_model = object()
+
+        vc = object.__new__(VoiceChanger)
+        vc.device = "cuda"
+        vc._unified_graph_failed = False
+        vc._sola_graph_cache = None
+        vc._tail_remaining = 0
+        vc.crossfade_frame = 4
+        vc._pinned_out = None
+        vc.sola_buffer = torch.zeros(4)
+        vc._unified_graph_cache = ("stale-key", Mock(reset=lambda: events.append("reset-old")), torch.zeros(4))
+        rt = types.SimpleNamespace(
+            pipeline=pipe,
+            block_frame_16k=4,
+            _pinned_in_16k=None,
+            _gpu_in_16k=torch.zeros(4),
+            convert_buffer=torch.zeros(4),
+            pitch_buffer=torch.zeros(4),
+            pitchf_buffer=torch.zeros(4),
+            input_sensitivity=0.0,
+        )
+        vc.vc_model = rt
+
+        with patch("torch.cuda.synchronize", side_effect=lambda _: events.append("sync")), \
+             patch("torch.cuda.graph_pool_handle", side_effect=RuntimeError("no-pool")):
+            result = vc._try_unified_graph(
+                np.zeros(4, dtype=np.float32),
+                np.zeros(4, dtype=np.float32),
+                4,
+                0,
+                0.0,
+                0.33,
+                1.0,
+            )
+        self.assertIsNone(result)
+        self.assertEqual(events, ["sync", "reset-old"])
+        self.assertIsNone(vc._unified_graph_cache)
+        self.assertFalse(pipe._graph_supported)
+
     def test_huggingface_url_candidates_honors_mirror_and_fallbacks(self):
         import os
         from rvc.lib.tools.http_download import huggingface_url_candidates

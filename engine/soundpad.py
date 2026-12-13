@@ -199,16 +199,21 @@ class SoundpadPlayer:
         if prev_source is not None and prev_source is not source:
             prev_source.close()
 
-    def finish_track(self, *, monitor: bool, playback_id=None) -> None:
+    def detach_track(self, *, monitor: bool, playback_id=None):
+        """Clear a track under _lock without blocking on closing any AppAudioStream."""
         source = None
         with self._lock:
             if playback_id is not None and self._playback_id != playback_id:
-                return
+                return None
             track = int(bool(monitor))
             self._tracks[track] = None
             self._cursors[track] = 0
             if not monitor:
                 source, self._app_source = self._app_source, None
+        return source
+
+    def finish_track(self, *, monitor: bool, playback_id=None) -> None:
+        source = self.detach_track(monitor=monitor, playback_id=playback_id)
         if source is not None:
             source.close()
 

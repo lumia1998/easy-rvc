@@ -159,6 +159,15 @@ impl RuntimeManager {
         }
     }
 
+    pub fn clear_transient_probe_state(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            if !state.phase.is_busy() && state.verified_runtime.is_none() {
+                state.error = None;
+                state.reuse_details = None;
+            }
+        }
+    }
+
     /// Discovers existing local CUDA/ROCm PyTorch environments:
     /// 1. Checks common local directories (including `uv` directories).
     /// 2. Falls back to full-disk scanning unless a complete runtime was found.
@@ -1643,7 +1652,14 @@ fn run_hidden(
         if let Some(status) = child.try_wait().map_err(|err| err.to_string())? {
             break status;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let poll_ms = if elapsed < Duration::from_millis(500) {
+            10
+        } else if elapsed < Duration::from_secs(2) {
+            25
+        } else {
+            100
+        };
+        std::thread::sleep(Duration::from_millis(poll_ms));
     };
     #[cfg(windows)]
     drop(job);
@@ -2248,19 +2264,21 @@ fn run_reuse_pipeline(
     std::fs::write(&pth_path, format!("{}\n", candidate.site_packages.display()))
         .map_err(|err| format!("Failed to link local PyTorch site-packages: {err}"))?;
 
-    if let Some(env_root) = candidate.python.parent() {
-        let conda_dll_dir = env_root.join("Library").join("bin");
-        if conda_dll_dir.is_dir() {
-            // Quote paths as Python string literals and retain the directory
-            // handle for the interpreter lifetime, including delayed DLL imports.
-            let quoted = serde_json::to_string(&conda_dll_dir.to_string_lossy())
-                .map_err(|err| err.to_string())?;
-            let code = format!(
-                "import os\nif hasattr(os, 'add_dll_directory') and os.path.isdir({quoted}):\n    _rvc_dll_dir = os.add_dll_directory({quoted})\n"
-            );
-            std::fs::write(overlay_site.join("sitecustomize.py"), code)
-                .map_err(|err| format!("Could not configure Conda DLL search paths: {err}"))?;
-        }
+    let conda_dll_dir = [candidate.python.parent(), base_python.parent()]
+        .into_iter()
+        .flatten()
+        .map(|root| root.join("Library").join("bin"))
+        .find(|dir| dir.is_dir());
+    if let Some(conda_dll_dir) = conda_dll_dir {
+        // Quote paths as Python string literals and retain the directory
+        // handle for the interpreter lifetime, including delayed DLL imports.
+        let quoted = serde_json::to_string(&conda_dll_dir.to_string_lossy())
+            .map_err(|err| err.to_string())?;
+        let code = format!(
+            "import os\nif hasattr(os, 'add_dll_directory') and os.path.isdir({quoted}):\n    _rvc_dll_dir = os.add_dll_directory({quoted})\n"
+        );
+        std::fs::write(overlay_site.join("sitecustomize.py"), code)
+            .map_err(|err| format!("Could not configure Conda DLL search paths: {err}"))?;
     }
 
     if candidate.missing.iter().any(|m| m.eq_ignore_ascii_case("torchaudio")) {
@@ -2539,6 +2557,21 @@ mod tests {
         assert!(matches!(picked, Ok(LocalRuntimeProbe::ReusableTorch(c)) if c.python == Path::new("found.exe")));
         assert!(!mgr.cancel.load(Ordering::SeqCst));
         assert_eq!(mgr.snapshot().phase, SetupPhase::Preparing);
+    }
+
+    #[test]
+    fn clear_transient_probe_state_drops_stale_error_and_reuse_details_when_idle() {
+        let mgr = RuntimeManager::new();
+        {
+            let mut snap = mgr.state.lock().unwrap();
+            snap.phase = SetupPhase::Cancelled;
+            snap.error = Some("invalid python".into());
+            snap.reuse_details = Some("bad.exe · soundfile".into());
+        }
+        mgr.clear_transient_probe_state();
+        let snap = mgr.snapshot();
+        assert!(snap.error.is_none());
+        assert!(snap.reuse_details.is_none());
     }
 
     #[cfg(windows)]

@@ -37,6 +37,7 @@ pub(super) struct MicFollow {
     missing_since: Option<Instant>,
     active: Option<String>,
     monitor: Option<String>,
+    failed_monitor: Option<(String, u8)>,
     candidate: Option<Selection>,
     next_check: Option<Instant>,
     checking: bool,
@@ -58,6 +59,7 @@ impl MicFollow {
         self.last_retry = None;
         self.pending = None;
         self.restart = false;
+        self.failed_monitor = None;
         self.request_refresh();
     }
 
@@ -123,7 +125,31 @@ impl MicFollow {
         }
         self.active = Some(mic.id.clone());
         self.monitor = env.default_physical_speaker().map(|d| d.id.clone());
+        self.failed_monitor = None;
         self.request_refresh();
+    }
+
+    fn record_monitor_failure(&mut self, target_id: Option<&str>, refresh: bool) -> bool {
+        let Some(id) = target_id else {
+            return false;
+        };
+        if refresh {
+            self.failed_monitor = Some((id.to_owned(), 2));
+            return true;
+        }
+        let count = match &self.failed_monitor {
+            Some((prev, n)) if prev == id => n.saturating_add(1),
+            _ => 1,
+        };
+        self.failed_monitor = Some((id.to_owned(), count));
+        count >= 2
+    }
+
+    fn sync_monitor_failure_target(&mut self, target_id: Option<&str>) -> bool {
+        if self.failed_monitor.as_ref().is_some_and(|(id, _)| Some(id.as_str()) != target_id) {
+            self.failed_monitor = None;
+        }
+        self.failed_monitor.as_ref().is_some_and(|(id, count)| Some(id.as_str()) == target_id && *count >= 2)
     }
 
     // Require two matching snapshots. SteamVR and the streaming client change
@@ -169,21 +195,38 @@ impl EasyRvcApp {
                 if pending.kind == "input" {
                     if let Some(mic) = pending.target {
                         let monitor = self.mic_follow.monitor.take();
+                        let failed_monitor = self.mic_follow.failed_monitor.take();
                         self.mic_follow.started(&mic, &self.audio_env, self.config.preferred_input_device.is_none());
                         self.mic_follow.monitor = monitor;
+                        self.mic_follow.failed_monitor = failed_monitor;
                         self.persist_desktop_mic();
                     }
                 } else if pending.kind == "monitor" {
                     self.mic_follow.monitor = pending.target.map(|d| d.id);
+                    self.mic_follow.failed_monitor = None;
                 }
                 self.mic_follow.request_refresh();
             }
             status => {
+                if matches!(status, RebindState::Pending) {
+                    self.engine.cancel_pending_rebind(pending.request);
+                }
                 // A stale PortAudio device table requires full re-enumeration.
                 // Never tear down a working cable because only monitoring failed.
                 self.mic_follow.restart = (pending.kind != "monitor" || self.preview_only)
                     && (!snap.running || matches!(status, RebindState::Failed { refresh: true } | RebindState::Pending));
-                if !self.mic_follow.restart {
+                if self.mic_follow.restart {
+                    self.mic_follow.request_refresh();
+                } else if pending.kind == "monitor" && !self.preview_only && snap.running {
+                    let refresh = matches!(status, RebindState::Failed { refresh: true });
+                    let suppressed = self.mic_follow.record_monitor_failure(
+                        pending.target.as_ref().map(|d| d.id.as_str()),
+                        refresh,
+                    );
+                    if !suppressed {
+                        self.mic_follow.next_check = Some(Instant::now() + Duration::from_secs(5));
+                    }
+                } else {
                     self.mic_follow.next_check = Some(Instant::now() + Duration::from_secs(3));
                 }
             }
@@ -235,10 +278,13 @@ impl EasyRvcApp {
             RoleDefaults::default()
         };
         let monitor_enabled = self.preview_only || self.config.monitor_enabled || self.config.sfx_monitor;
+        let monitor_suppressed = !self.preview_only
+            && self.mic_follow.sync_monitor_failure_target(monitor.as_deref());
         let snap = self.engine.snapshot();
-        let stalled = monitor_enabled && snap.monitor_stalled;
+        let stalled = monitor_enabled && !monitor_suppressed && snap.monitor_stalled;
         let input_changed = self.mic_follow.active != input;
-        let changed = input_changed || stalled || (monitor_enabled && self.mic_follow.monitor != monitor);
+        let monitor_changed = monitor_enabled && !monitor_suppressed && self.mic_follow.monitor != monitor;
+        let changed = input_changed || stalled || monitor_changed;
         let can_start = self.enabled && input.is_some()
             && if self.preview_only { monitor.is_some() } else { env.has_vbcable() };
         let missing = self.mic_follow.active.as_ref().is_some_and(|id| {
@@ -251,9 +297,16 @@ impl EasyRvcApp {
             self.mic_follow.missing_since = None;
             false
         };
-        let confirmed = self.mic_follow.confirm(Selection {
+        let selection_monitor = if !monitor_enabled {
+            None
+        } else if monitor_suppressed {
+            self.mic_follow.monitor.clone()
+        } else {
+            monitor
+        };
+        let confirmed = self.mic_follow.restart || self.mic_follow.confirm(Selection {
             input,
-            monitor: if monitor_enabled { monitor } else { None },
+            monitor: selection_monitor,
             reclaim: reclaim.clone(),
             steamvr: env.steamvr_running,
             lost: lost || stalled,
@@ -309,6 +362,11 @@ impl EasyRvcApp {
             }
             if !std::mem::take(&mut self.mic_follow.restart) && snap.model_load == ModelLoadState::Ready {
                 if let Ok(request) = self.engine.rebind_audio(snap.request_id(), kind, target.as_ref()) {
+                    if let Some(start) = self.pending_audio_start.as_mut() {
+                        if start.request_id == snap.request_id() {
+                            start.request_id = request;
+                        }
+                    }
                     self.mic_follow.pending = Some(PendingSwitch {
                         request, kind, target, since: Instant::now(),
                     });
@@ -425,5 +483,22 @@ mod tests {
         assert!(follow.confirm(sample(true, "pico", Some(2)), false));
         assert!(!follow.confirm(sample(false, "desk", None), false));
         assert!(follow.confirm(sample(false, "desk", None), false));
+    }
+
+    #[test]
+    fn unseen_or_repeatedly_failing_monitor_is_suppressed_until_target_changes() {
+        let mut follow = MicFollow { monitor: Some("spk-a".into()), ..Default::default() };
+        assert!(follow.record_monitor_failure(Some("spk-b"), true));
+        assert!(follow.sync_monitor_failure_target(Some("spk-b")));
+        // Switching to a different speaker clears suppression.
+        assert!(!follow.sync_monitor_failure_target(Some("spk-a")));
+        assert!(follow.failed_monitor.is_none());
+        // Non-refresh failures allow one retry before suppressing, without losing count across polls.
+        assert!(!follow.record_monitor_failure(Some("spk-c"), false));
+        assert!(!follow.sync_monitor_failure_target(Some("spk-c")));
+        assert!(follow.record_monitor_failure(Some("spk-c"), false));
+        assert!(follow.sync_monitor_failure_target(Some("spk-c")));
+        follow.reset_session();
+        assert!(!follow.sync_monitor_failure_target(Some("spk-c")));
     }
 }

@@ -610,7 +610,7 @@ impl EasyRvcApp {
             snap
         };
         self.maybe_finish_pending_hide_vbcable(&snap);
-        let rt_snap = self.runtime_manager.snapshot();
+        let mut rt_snap = self.runtime_manager.snapshot();
         let prev_phase = self.runtime_setup.phase;
         let mut rt_changed = rt_snap.phase != prev_phase
             || rt_snap.candidates.len() != self.runtime_setup.candidates.len()
@@ -641,6 +641,9 @@ impl EasyRvcApp {
                 if let Some(error) = rt_snap.error.clone() {
                     self.banner_notice = Some(BannerNotice::error(error));
                 }
+                self.runtime_manager.clear_transient_probe_state();
+                rt_snap.error = None;
+                rt_snap.reuse_details = None;
                 rt_changed = true;
             }
         }
