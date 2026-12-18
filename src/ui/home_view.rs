@@ -263,6 +263,30 @@ impl EasyRvcApp {
                                 }),
                             ))
                     }))
+                    .child({
+                        let downloading = self.preset_model_download.is_some();
+                        let mut btn = action_button(
+                            "home-download-preset-models",
+                            sp,
+                            ActionTone::Soft,
+                            Some(IconName::Download),
+                            if downloading {
+                                self.preset_model_download_label()
+                            } else {
+                                s.t("内置模型", "Built-in Models").to_string()
+                            },
+                            true,
+                            cx.listener(move |this, _, window, cx| {
+                                if !downloading {
+                                    this.download_preset_models(window, cx);
+                                }
+                            }),
+                        );
+                        if downloading {
+                            btn = btn.opacity(0.55).cursor_default();
+                        }
+                        btn
+                    })
                     .child(action_button(
                         "home-import-models",
                         sp,
@@ -548,6 +572,27 @@ impl EasyRvcApp {
                             s.t("导入模型 (.pth / .zip)", "Import Models (.pth / .zip)"), false,
                             cx.listener(|this, _, window, cx| this.open_import_models_dialog(window, cx)),
                         ))
+                        .child({
+                            let downloading = self.preset_model_download.is_some();
+                            let mut btn = action_button(
+                                "home-empty-download-preset-models", sp, ActionTone::Soft, Some(IconName::Download),
+                                if downloading {
+                                    self.preset_model_download_label()
+                                } else {
+                                    s.t("下载内置测试模型（曼波 / 牢大）", "Download Built-in Test Models (Manbo / Laoda)").to_string()
+                                },
+                                false,
+                                cx.listener(move |this, _, window, cx| {
+                                    if !downloading {
+                                        this.download_preset_models(window, cx);
+                                    }
+                                }),
+                            );
+                            if downloading {
+                                btn = btn.opacity(0.55).cursor_default();
+                            }
+                            btn
+                        })
                         .child(action_button(
                             "home-link-modelscope", sp, ActionTone::Soft, Some(IconName::ExternalLink),
                             s.t("获取首个音色（魔搭国内直连）", "Get First Voice (ModelScope)"), false,

@@ -96,6 +96,8 @@ pub struct EasyRvcApp {
     pub(super) folder_picker_open: bool,
     pub(super) preset_download: Option<std::sync::mpsc::Receiver<(usize, usize)>>,
     pub(super) preset_progress: (usize, usize),
+    pub(super) preset_model_download: Option<std::sync::mpsc::Receiver<(usize, usize)>>,
+    pub(super) preset_model_progress: (usize, usize),
     pub hwnd_raw: isize,
     pub minimized_to_tray: bool,
     pub show_close_dialog: bool,
@@ -410,6 +412,8 @@ impl EasyRvcApp {
             folder_picker_open: false,
             preset_download: None,
             preset_progress: (0, 0),
+            preset_model_download: None,
+            preset_model_progress: (0, 0),
             hwnd_raw,
             minimized_to_tray: false,
             show_close_dialog: false,
@@ -554,6 +558,14 @@ impl EasyRvcApp {
         self.check_direct_app_output(cx);
         if let Some(progress) = self.preset_download.as_ref().and_then(|rx| rx.try_iter().last()) {
             self.preset_progress = progress;
+            cx.notify();
+        }
+        if let Some(progress) = self
+            .preset_model_download
+            .as_ref()
+            .and_then(|rx| rx.try_iter().last())
+        {
+            self.preset_model_progress = progress;
             cx.notify();
         }
         let snap = self.engine.snapshot();

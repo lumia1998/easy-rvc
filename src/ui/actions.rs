@@ -914,6 +914,68 @@ impl EasyRvcApp {
         }
     }
 
+    pub(super) fn preset_model_download_label(&self) -> String {
+        let (done, total) = self.preset_model_progress;
+        if total == 0 {
+            self.strings().t("下载中", "Downloading").into()
+        } else {
+            format!("{done}/{total}")
+        }
+    }
+
+    pub fn download_preset_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preset_model_download.is_some() {
+            return;
+        }
+        let dest = PathBuf::from(&self.config.models_dir);
+        if dest.as_os_str().is_empty() {
+            return;
+        }
+        let use_china_mirror = self.config.download_mirror.use_china_mirrors();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.preset_model_download = Some(rx);
+        self.preset_model_progress = (0, 0);
+        let s = self.strings();
+        self.banner_notice = Some(BannerNotice::info(s.t(
+            "正在下载内置模型（曼波、牢大）…",
+            "Downloading built-in models (Manbo, Laoda)…",
+        )));
+        cx.notify();
+        cx.spawn_in(window, async move |weak_view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::preset_models::download_preset_models(&dest, use_china_mirror, |done, total| {
+                        let _ = tx.send((done, total));
+                    })
+                })
+                .await;
+            let _ = weak_view.update_in(cx, |this, window, cx| {
+                this.preset_model_download = None;
+                let s = this.strings();
+                this.banner_notice = Some(match result {
+                    Ok(report) if report.failed.is_empty() => {
+                        BannerNotice::info(preset_model_notice(s, report))
+                    }
+                    Ok(report) => {
+                        let retry = s.t("再次点击内置模型可补下载。", "Click Built-in Models again to retry.");
+                        BannerNotice::error(format!(
+                            "{} · {retry}",
+                            preset_model_notice(s, report)
+                        ))
+                    }
+                    Err(error) => BannerNotice::error(format!(
+                        "{} {error}",
+                        s.t("内置模型下载失败。", "Could not download the built-in models.")
+                    )),
+                });
+                this.silent_rescan_models(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn download_preset_sounds(&mut self, cx: &mut Context<Self>) {
         if self.preset_download.is_some() {
             return;
@@ -1459,6 +1521,28 @@ fn preset_download_notice(s: crate::i18n::Strings, report: PresetDownloadReport)
     } else {
         format!(
             "Default sounds: {} downloaded, {} already present, {} failed",
+            report.downloaded, report.skipped, report.failed.len()
+        )
+    }
+}
+
+fn preset_model_notice(
+    s: crate::i18n::Strings,
+    report: crate::preset_models::PresetModelReport,
+) -> String {
+    if s.is_zh() {
+        format!(
+            "内置模型：新下载 {} 个，已存在 {} 个，失败 {} 个",
+            report.downloaded, report.skipped, report.failed.len()
+        )
+    } else if s.is_ja() {
+        format!(
+            "内蔵モデル：新規 {} 件、既存 {} 件、失敗 {} 件",
+            report.downloaded, report.skipped, report.failed.len()
+        )
+    } else {
+        format!(
+            "Built-in models: {} downloaded, {} already present, {} failed",
             report.downloaded, report.skipped, report.failed.len()
         )
     }
